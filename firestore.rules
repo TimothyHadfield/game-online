@@ -25,6 +25,8 @@ rules_version = '2';
 //      are both over 40 s old.
 //   7. games/{gameId}/users/{uid}/sets/*: only that signed-in (non-anonymous)
 //      account reads or writes its saved sets (Mystery Face custom people).
+//   8. games/{gameId}/users/{uid}/history/*: the same for finished games
+//      (Catan in-person history), one doc {at, data} per game, at most 200 KB.
 // ============================================================================
 
 service cloud.firestore {
@@ -164,6 +166,20 @@ service cloud.firestore {
                     && d().keys().hasOnly(['title', 'people', 'updatedAt'])
                     && d().title is string && d().title.size() <= 40
                     && d().people is list && d().people.size() <= 40;
+    }
+
+    // ---- 8. a player's finished games (Catan in-person history, 2026-11-29) ----
+    // One doc per finished game, written once (re-saving the same id overwrites, no duplicates).
+    // Only that signed-in (non-anonymous) account reads, writes or deletes them.
+    match /games/{gameId}/users/{u}/history/{gid} {
+      function owner() { return signedIn() && u == uid() && gameId.matches('^[a-z0-9-]{1,32}$'); }
+      allow read, delete: if owner();
+      allow create, update: if owner()
+                    && request.auth.token.firebase.sign_in_provider != 'anonymous'
+                    && gid.matches('^[A-Za-z0-9_-]{1,40}$')
+                    && d().keys().hasOnly(['at', 'data'])
+                    && d().at is number
+                    && d().data is string && d().data.size() <= 200000;
     }
 
     // ---- 5. self-cleaning (TTL policies need billing, so the clients sweep) ----

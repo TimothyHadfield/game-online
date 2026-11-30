@@ -205,6 +205,27 @@ const move = (by, seat, extra = {}) => Object.assign({ by, seat, a: { card: 5 },
   await check("sets only under a valid game id", assertFails(setDoc(doc(acct("dana"), "games/BAD!/users/dana/sets/s1"), SET())));
   await check("dana deletes her set", assertSucceeds(deleteDoc(doc(acct("dana"), S("dana")))));
 
+  console.log("Finished games on a player's account (Catan in-person history)");
+  await env.clearFirestore();
+  const H = (u, id = "g1") => `games/catan/users/${u}/history/${id}`;
+  const GAME = (len = 2000) => ({ at: Date.now(), data: "x".repeat(len) });
+  await check("dana saves a finished game on her own account", assertSucceeds(setDoc(doc(acct("dana"), H("dana")), GAME())));
+  await check("dana reads her game", assertSucceeds(getDoc(doc(acct("dana"), H("dana")))));
+  await check("dana lists her games", assertSucceeds(getDocs(collection(acct("dana"), `games/catan/users/dana/history`))));
+  await check("dana re-saves the same game (no duplicate)", assertSucceeds(setDoc(doc(acct("dana"), H("dana")), GAME(3000))));
+  await check("eve CANNOT read dana's game", assertFails(getDoc(doc(acct("eve"), H("dana")))));
+  await check("eve CANNOT list dana's games", assertFails(getDocs(collection(acct("eve"), `games/catan/users/dana/history`))));
+  await check("eve CANNOT write into dana's history", assertFails(setDoc(doc(acct("eve"), H("dana", "g2")), GAME())));
+  await check("eve CANNOT delete dana's game", assertFails(deleteDoc(doc(acct("eve"), H("dana")))));
+  await check("signed-out user reads no game", assertFails(getDoc(doc(anon(), H("dana")))));
+  await check("an anonymous login (no account) CANNOT save games", assertFails(setDoc(doc(anonAcct("fay"), H("fay")), GAME())));
+  await check("game with extra fields refused", assertFails(setDoc(doc(acct("dana"), H("dana", "g3")), Object.assign(GAME(), { x: 1 }))));
+  await check("game over 200,000 characters refused", assertFails(setDoc(doc(acct("dana"), H("dana", "g4")), GAME(200001))));
+  await check("game whose data isn't text refused", assertFails(setDoc(doc(acct("dana"), H("dana", "g5")), { at: Date.now(), data: { a: 1 } })));
+  await check("game id with odd characters refused", assertFails(setDoc(doc(acct("dana"), H("dana", "a.b")), GAME())));
+  await check("history only under a valid game id", assertFails(setDoc(doc(acct("dana"), "games/BAD!/users/dana/history/g1"), GAME())));
+  await check("dana deletes her game", assertSucceeds(deleteDoc(doc(acct("dana"), H("dana")))));
+
   await env.cleanup();
   console.log(`\nrules:${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
