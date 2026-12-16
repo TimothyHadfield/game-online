@@ -1,7 +1,7 @@
 # progress — game-online
 
 ## START HERE
-Read this, then README.md (API + Changelog) and CLAUDE.md (commands). Last updated 2026-10-27 (online v2).
+Read this, then README.md (API + Changelog) and CLAUDE.md (commands). Last updated 2026-12-16 (Find players + 2-digit codes, stamp **9e5f984d**, kit f3d1489).
 
 ## Goal right now
 Shared online layer for ~25 game sites: "regular play online with a computer or other online players" (Tim). $0, Firebase Spark only.
@@ -17,6 +17,7 @@ Shared online layer for ~25 game sites: "regular play online with a computer or 
 | Switch-ons | Catan, Cribbage, Wavelength, Bank stay **OFF** (don't fit the guard). Part B (open tables, quick match, rematch, chat, timer) **not built** (no budget). |
 | 2026-10-27 release | Away player → computer plays FOR them after 60 s (`turnTimeoutSec`); seat handed back on return / tap / `reclaim()`; host takeover 43 s measured (was ≥75 s); "Online play couldn't load. Check your internet and try again."; new host's first move waits for the table. Games must re-copy online.js (README Changelog). |
 | Earlier fixes | 10-20: seats belong to a login (uid); stale tap `{ok:false, stale:true}`; empty seats offline; sign-in retry; createRoom one write. |
+| 2026-12-16 Find players | Tim: a "find user" button (few people online) and 2-digit codes. Built: `findPlayers()` drop-in button + live sheet, `watchOpen()`, open-room board `games/{g}/open/{code}` (rule block 9), codes 10–99 unique per game. **Rules + index deployed** after 158/158 emulator checks (12 new failed on old rules); e2e part 13 (6 checks, failed on old online.js); full suite green (local 7, v2 7, e2e 3+1+3+6+21). **In 26 games, live:** Bank, Battleship, Carcassonne, Checkers, Clocktower, Clue, Codenames, Connect_Four, Coup, Cover_Your_Assets, Dominion, Evolution, Exploding_Kittens, Hearts_Spades, King_of_Tokyo, Monopoly, Pandemic, Risk, Seven_Wonders, Splendor, Stratego, Texas_Holdem, Wavelength, Werewolf, Mystery_Face, Same_Word. Each: live online.js has findPlayers, 393 px shot with button + sheet, no console errors. Two-browser on LIVE (one tap from the list joins, then a move): Connect Four, Coup, Same Word (scratch script, not in repo). **Still to do:** Catan, Ticket_to_Ride, Skull_King (another chat was in them), Cribbage and Secret_Hitler (own online files). |
 | Demo | Live on Pages. Two-browser test passes on the LIVE site (WebKit iPhone size + Chromium). |
 
 ## Online-guard numbers (Tim 10-27: busy day must stay under 10% of the free quota for a new feature)
@@ -28,6 +29,8 @@ Old (pre-v2) heartbeat cost per room-hour (writes / reads): 2 players 300 / 600 
 - Tim 2026-10-27: "For Online play, talk to me before you're going to set something up that requires anything more than the firebase system we already have set up or takes up a large portion of our free plan that we have."
 
 ## Traps
+- **2-digit codes (12-16):** a game's own join check must accept them (several had `code.length !== 5`; Checkers' cleaner even stripped digits). New games: test joining with "42". Finished/abandoned rooms keep their code until swept (expireAt 2 days); createRoom looks first and falls back to 5 characters after 25 taken codes.
+- `findPlayers` copies the Join button's class minus `primary`; in a few layouts it needed one line of game CSS (Coup sheet width, Werewolf `.join-row` wrap, Exploding Kittens grid column).
 - **Games load `online.js?v=<stamp>`** (`node tools/stamp.mjs`, a content hash; v2 = `a3d0418b`). After any change to online.js, every game copy needs the new stamp; `node tools/stamp.mjs --check <game>...` lists stale ones. Stamped 2026-10-27: 25 games. NOT yet: Seven_Wonders, King_of_Tokyo, Coup (builders were in them); Secret_Hitler has its own online.js.
 - **Firestore TTL policies need billing.** The deploy fails with "billing disabled" and leaves the old rules unreleased. Never add `ttl: true`. Cleanup = rules let anyone list/delete only expired docs + `sweep()` on createRoom.
 - Sweep queries must use a cutoff about 10 min in the past: client clocks run ahead of `request.time`, and rules then deny the list.
@@ -60,3 +63,4 @@ Old (pre-v2) heartbeat cost per room-hour (writes / reads): 2 players 300 / 600 
 - createRoom speed under load: not timed under real load.
 - The silenced auth/network-request-failed rejection: not reproduced.
 - 60 s default turn timeout and the "any tap takes the seat back" behaviour are builder choices (Tim's call if he wants different).
+- Find players (12-16): two-browser join only on Connect Four, Coup, Same Word; the other 23 games only show the button and an empty list (headless, 393 px). Real iPhone numeric keypad not seen. Old 5-letter links/saved rooms: rules + joinRoom accept them (tested), not tried in a browser. Builder choices for Tim: label "Find players"; all lobby rooms are listed (no hide switch); a room drops off the list when its host's page hasn't checked in for 7 min (the brief's "30 min no activity" read as "host's page closed"); codes 10–99 (no leading zero).

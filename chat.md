@@ -1,5 +1,12 @@
 # chat — game-online
 
+## 2026-12-16 — Find players + 2-digit room codes
+- **Asked (manager, Tim's words):** "find user" button because so few people are online; codes "only like 2 digit numbers". Roll out to every game on the shared copy + Mystery Face (+ Same Word, added mid-task).
+- **Decided:** separate open-room board `games/{g}/open/{code}` (lobby fields only) instead of listing rooms; host re-posts every 3 min while visible, finders hide after 7 min; codes 10–99 checked with a getDoc before the write; drop-in `findPlayers()` that drives the game's own code box + Join/Create so lobbies stay the same.
+- **Built:** online.js 9e5f984d, rules block 9 + open index (deployed), rules tests +26, e2e part 13. 26 games re-copied and wired (3 helper agents did 24 games' code edits; lead did Connect Four, Same Word, CSS fits, all browser checks).
+- **Verified:** fail-first (12 rules checks / part 13 on old code), full suite green, 26 live 393 px shots, two-browser live joins (Connect Four, Coup, Same Word).
+- **Open:** Catan, Ticket_to_Ride, Skull_King, Cribbage, Secret_Hitler not done; see progress.md NOT verified.
+
 ## 2026-10-19 — first build
 - **Asked:** a shared online layer for ~25 static game sites. Tim: "regular play online with a computer or other online players". $0.
 - **Decided:** one Firebase project `th-board-games` (Spark). Host-authoritative like Cribbage. Private `hands/{uid}` per seat. Host takeover after 75 s of silence. No TTL (it needs billing), so clients sweep expired docs instead.
