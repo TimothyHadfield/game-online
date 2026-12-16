@@ -80,7 +80,19 @@ await online.act(action);                           // your move (checked again 
 await online.reclaim();                             // take your seat back from the computer playing it for you (automatic on return / any tap)
 await online.leave();                               // player: seat becomes a computer. Host: hands over, or closes
 await online.close();                               // host: end the room for everyone, delete it now
+const stop = online.watchOpen(({ rooms, error }) => …); // this game's waiting rooms, live: [{ code, name, seats, free, createdAt, at }]
+
+// "Find players" button for the game's own online screen (one call at boot; survives re-renders)
+import { findPlayers } from "./online.js";
+findPlayers({ online: () => getOnline(), code: "#oCode", join: "#oJoin", create: "#oCreate" });
 ```
+
+`findPlayers` puts a button (Join's class, minus `primary`) right after Create (or `after:`), and
+sets the code box to `inputmode="numeric"`. Its sheet lists this game's waiting rooms, newest
+first; a tap types the code into the game's box and clicks the game's own Join (or calls
+`onJoin(code)`), so the game's lobby, start and reconnect are unchanged. With none waiting it
+says "No one is waiting right now." and offers "Make a room and wait" (clicks Create, or `onCreate()`).
+**Games that check the code length (`!== 5`) must accept 2-digit codes too.**
 
 Every call returns `{ ok: true, ... }` or `{ ok: false, message }` — it never throws.
 `act` may return `{ ok: false, stale: true, message }` when your screen was one update behind:
@@ -127,7 +139,8 @@ table with the old hand.
 
 | Thing | How |
 |---|---|
-| Room code | 5 characters, no O/0/I/1. Rooms can be fetched by code, never listed. |
+| Room code | 2 digits, 10–99, unique per game while the room exists (createRoom looks before it writes; after 25 taken codes it falls back to the old 5 characters). Old 5-character codes still join and resume. Rooms can be fetched by code, never listed. |
+| Find players | While a room is in the lobby its host posts a notice at `games/{gameId}/open/{code}` = `{ name, seats, free, createdAt, at, expireAt }` (no uids, no state): on create, when seats change, and every 3 min while the host's page is visible. Start and close take it down. Finders list ≤30 notices (rules: signed in, `limit ≤ 50`, one game only) and hide full rooms and notices not refreshed for 7 min (host gone). Cost: ~1 write per 3 min per waiting room, ~1 read per notice change per open Find sheet. |
 | Join | Joiner leaves a note; the host's browser seats them in the first empty seat. Mid-game, the same login walks straight back into its seat; a **different** login typing an offline player's name needs the host's Allow (or an open seat). Only the host can write who sits where (rules-tested). |
 | Moves | Host's own moves apply instantly. Others write a move doc; rules only accept it for **your seat, when your seat is in `toAct`**; the host applies it with your `apply` (illegal = dropped). |
 | Batching (v2) | The host does **not** write the room after every move. Each move becomes a frame `{v, p, t}`; the room (with `frames`, up to 200) is written only when the game ends, seats change, a person other than the host newly has to act (the rules check `toAct` on the room), 2+ friends need news, or 20 s pass. If exactly one friend is waiting on news, the host writes only that friend's `hands/{uid}` doc, with `pub` + `toAct` added. Friends replay the frames one by one (computer moves still look step by step). Watchers may see other players' moves up to 20 s late. |
@@ -186,6 +199,15 @@ Keep games under it:
 - The security rules are tested once, here (`cd test && npm test`). Games don't redo it.
 
 ## Changelog
+
+- **2026-12-16 — Find players + 2-digit codes. Re-copy `online.js` and wire the button.**
+  Tim: "find user" button because so few people are online; codes "only like 2 digit numbers".
+  New: `findPlayers({...})` (drop-in button + live list), `online.watchOpen(cb)`, the open-room board
+  (rule block 9), codes 10–99 unique per game, `joinRoom` drops spaces/dashes. Rules: room codes
+  `^[1-9][0-9]$` or the old `^[A-Z0-9]{4,8}$`; `games/{g}/open/{code}` listable (limit ≤ 50) and
+  written only by that room's host while it's in the lobby. 158/158 emulator checks (12 new ones
+  failed on the old rules); online.test.mjs part 13 (6 checks, failed on the old online.js).
+  Per game: copy online.js, stamp, one `findPlayers` call, and let the join box accept 2 digits.
 
 - **2026-11-06 — saved sets on accounts (Mystery Face).** New rule block 7:
   `games/{gameId}/users/{uid}/sets/{setId}` = `{ title (≤40), people (≤40), updatedAt }`, read/write by that

@@ -44,8 +44,16 @@ export const FIREBASE_CONFIG = {
 // nothing. The security boundary is firestore.rules.
 
 const CDN = "https://www.gstatic.com/firebasejs/12.16.0/";
-const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no O/0, I/1
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no O/0, I/1 (old long codes, now only a fallback)
 const CODE_LEN = 5;
+// 2026-12-16 (Tim): room codes are 2-digit numbers, 10-99 (no leading zero to mix up),
+// unique per game while the room exists. Old 5-letter codes still join and resume.
+const SHORT_TRIES = 25;                 // after this many taken 2-digit codes, fall back to a long code
+// "Find players" board: the host's page re-posts its waiting room this often while it's
+// open, and the finder hides a room whose host hasn't re-posted in OPEN_STALE_MS (host gone).
+const OPEN_EVERY_MS = 3 * 60e3;
+const OPEN_STALE_MS = 7 * 60e3;
+const OPEN_TTL_MS = 3600e3;
 // Heartbeats are the biggest steady cost on the free quota (1 write + 1 read
 // per member each). The host beats often so a lost host is noticed fast; the
 // other players beat slowly, so a 3-4 player room costs no more than before.
@@ -283,6 +291,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     pres: (uid) => F.doc(db, "games", gameId, "rooms", code, "presence", uid),
     joins: () => F.collection(db, "games", gameId, "rooms", code, "joins"),
     join: (uid) => F.doc(db, "games", gameId, "rooms", code, "joins", uid),
+    open: (c) => F.doc(db, "games", gameId, "open", c),
   };
   const expireAt = () => F.Timestamp.fromMillis(Date.now() + TTL_MS);
   const seenAt = (uid) => Math.max(presence[uid] || 0, actSeen[uid] || 0);
@@ -418,7 +427,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (!force && Date.now() - (store.get(KEY) || 0) < 6 * 3600e3) return 0;
     store.set(KEY, Date.now());
     let n = 0;
-    for (const g of ["rooms", "hands", "host", "actions", "presence", "joins"]) {
+    for (const g of ["rooms", "hands", "host", "actions", "presence", "joins", "open"]) {
       try {
         const snap = await F.getDocs(F.query(F.collectionGroup(db, g), F.where("expireAt", "<", F.Timestamp.fromMillis(Date.now() - 600e3)), F.limit(per)));
         for (const d of snap.docs) { try { await F.deleteDoc(d.ref); n++; } catch (e) {} }
@@ -437,11 +446,16 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (hostSeat < 0) { hostSeat = 0; S[0].kind = "human"; }
     S[hostSeat] = { kind: "human", name: cleanName(name), uid: me };
     for (let i = 0; i < S.length; i++) if (i !== hostSeat && S[i].kind === "human") S[i] = { kind: "empty", name: "", uid: "" };
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const c = newCode();
+    const tried = new Set();
+    for (let attempt = 0; attempt < SHORT_TRIES + 5; attempt++) {
+      const c = attempt < SHORT_TRIES ? newCode(tried) : longCode();
+      if (!c) continue;
       try {
+        // A 2-digit code may still be held by a room of this game (open, playing,
+        // or finished and not yet cleaned up, even one of our own): look first.
+        if (c.length === 2 && (await F.getDoc(P.room(c))).exists()) continue;
         // One plain write (no transaction: that was a read + a commit, slow under
-        // load). If the code is already someone's room the rules refuse it as an
+        // load). If someone took the code a moment ago the rules refuse it as an
         // update by a non-host, and we try another code.
         await F.setDoc(P.room(c), {
           gameId, hostUid: me, uids: [me], seats: S, seatUids: S.map((s) => s.uid),
@@ -461,7 +475,8 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
 
   async function joinRoom(c, name) {
     try { await ready(); } catch (e) { return fail(e); }
-    c = String(c || "").trim().toUpperCase();
+    c = String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (!c) return fail(new Error("Type the room code first."));
     await detach();
     let snap;
     try { snap = await F.getDoc(P.room(c)); } catch (e) { return fail(e); }
@@ -565,7 +580,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       else if (room.hostUid !== me && actingHost) stopHost();
       if (member) listenPresence();
       roomArrived();
-      if (actingHost) scheduleBots();
+      if (actingHost) { scheduleBots(); boardCheck(); }
       autoChanged();
       changed();
     }, (e) => roomListenError(c, e));
@@ -681,13 +696,72 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       const every = actingHost && hostBusy(viewToAct()) ? HOST_HEARTBEAT_MS : HEARTBEAT_MS;
       const last = Math.max(lastBeat, actingHost ? lastFlushAt : lastActAt);
       if (Date.now() - last >= every - 500) beat();
+      boardCheck();
     }, TICK_MS);
     if (globalThis.document) document.addEventListener("visibilitychange", onVisible);
   }
   function onVisible() {
-    if (document.visibilityState === "visible" && code && me && room) { beat(); cameBack(); }
+    if (document.visibilityState === "visible" && code && me && room) { beat(); cameBack(); boardCheck(true); }
     // Phone locked / tab hidden: send any batched moves now, the page may not come back.
     else if (document.visibilityState === "hidden" && actingHost && frames.length) flush();
+  }
+
+  // ------------------------------------------------------------ "Find players" board (2026-12-16)
+  // While the room is in the lobby, its host posts a small notice at games/{gameId}/open/{code}
+  // (host name, seats, free seats, times; nothing else), so others can find it without a code.
+  // Re-posted when the seats change and every few minutes while the host's page is open;
+  // taken down when the game starts or the room closes. A host who vanished simply stops
+  // re-posting, and finders hide notices older than OPEN_STALE_MS.
+  let boardSig = "", boardAt = 0, boardPosted = null, boardBusy = false;
+  function boardCheck(force) {
+    if (!actingHost || !room || !code || closing || boardBusy) return;
+    if (room.status !== "lobby") { boardDrop(); return; }
+    if (globalThis.document && document.visibilityState === "hidden") return;
+    const hs = room.seats[mySeat()] || {};
+    const free = room.seats.filter((s) => s.kind === "empty").length;
+    const sig = [code, hs.name, room.seats.length, free].join("|");
+    if (!force && sig === boardSig && Date.now() - boardAt < OPEN_EVERY_MS) return;
+    boardBusy = true; boardSig = sig; boardAt = Date.now();
+    const c = code;
+    const made = room.createdAt && room.createdAt.toMillis ? room.createdAt : F.Timestamp.now();
+    F.setDoc(P.open(c), { name: cleanName(hs.name), seats: room.seats.length, free, createdAt: made, at: F.serverTimestamp(), expireAt: F.Timestamp.fromMillis(Date.now() + OPEN_TTL_MS) })
+      .then(() => { boardPosted = c; })
+      .catch(() => { boardSig = ""; boardAt = Date.now(); })     // e.g. the game just started: try again later
+      .finally(() => { boardBusy = false; if (room && code === c && room.status === "lobby" && boardSig) boardCheck(); else if (room && room.status !== "lobby") boardDrop(); });
+  }
+  function boardDrop() {
+    if (!boardPosted) return Promise.resolve();
+    const c = boardPosted;
+    boardPosted = null; boardSig = "";
+    return F.deleteDoc(P.open(c)).catch(() => {});
+  }
+
+  /**
+   * Watch this game's waiting rooms (for a "Find players" list). cb gets
+   * { rooms: [{ code, name, seats, free, createdAt, at }], error } — newest first, only rooms
+   * with a free seat whose host is still there. Returns a stop function. ~1 read per notice change.
+   */
+  function watchOpen(cb) {
+    let stopped = false, unsub = null, raw = null;
+    const emit = () => {
+      if (stopped || !raw) return;
+      const t = Date.now();
+      const rooms = raw.filter((r) => r.free > 0 && r.at && t - r.at < OPEN_STALE_MS && r.code !== code)
+        .sort((a, b) => b.createdAt - a.createdAt);
+      try { cb({ rooms, error: null }); } catch (e) { console.error(e); }
+    };
+    const tick = setInterval(emit, 20000);
+    (async () => {
+      try { await ready(); } catch (e) { if (!stopped) cb({ rooms: [], error: humanError(e) }); return; }
+      if (stopped) return;
+      const q = F.query(F.collection(db, "games", gameId, "open"), F.orderBy("at", "desc"), F.limit(30));
+      unsub = F.onSnapshot(q, (snap) => {
+        raw = snap.docs.map((d) => { const x = d.data(); return { code: d.id, name: String(x.name || "Player"), seats: x.seats | 0, free: x.free | 0, createdAt: tsMillis(x.createdAt), at: tsMillis(x.at) }; });
+        emit();
+      }, (e) => { if (!stopped) cb({ rooms: [], error: humanError(e) }); });
+      if (stopped) unsub();
+    })();
+    return () => { stopped = true; clearInterval(tick); if (unsub) { try { unsub(); } catch (e) {} } };
   }
 
   /** This page is back (visible again, reloaded, or woke up): if a computer took our seat, take it back. */
@@ -1189,6 +1263,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       }
       changed();
       scheduleBots();
+      boardDrop();
       return { ok: true };
     } catch (e) { return fail(e); }
   }
@@ -1269,6 +1344,8 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       stopHost();
       stopTimers();
       await beatP;
+      // take the room off the "Find players" board first (the rules check the room's host)
+      if (room.status === "lobby" || boardPosted) { boardPosted = null; await F.deleteDoc(P.open(c)).catch(() => {}); }
       for (const u of uids) await F.deleteDoc(F.doc(db, "games", gameId, "rooms", c, "hands", u)).catch(() => {});
       for (const sub of ["actions", "presence", "joins"]) {
         try { const s = await F.getDocs(F.collection(db, "games", gameId, "rooms", c, sub)); for (const d of s.docs) await F.deleteDoc(d.ref).catch(() => {}); } catch (e) {}
@@ -1298,12 +1375,13 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     room = null; mine = null; code = null; presence = {}; joinPending = false; askingHost = false; myHandV = -1;
     progress = null; shownV = -1; roomSeen = false; pendingActAt = 0; lastHandAt = 0; busySince = 0;
     syncErr = null; clearTimeout(retryTimer); retryTimer = null; clearTimeout(holdT); holdT = null;
+    boardSig = ""; boardAt = 0;
   }
 
   return {
     mode: "online",
     on: ev.on,
-    ready, createRoom, joinRoom, resume, setSeat, setOptions, start, act, leave, close, sweep, reclaim,
+    ready, createRoom, joinRoom, resume, setSeat, setOptions, start, act, leave, close, sweep, reclaim, watchOpen,
     /** Host: answer a seat request (see the "seatRequest" event / snap.seatRequests). */
     allowSeat: (uid) => answerSeat(uid, true),
     denySeat: (uid) => answerSeat(uid, false),
@@ -1315,8 +1393,188 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   };
 }
 
+// ======================================================================
+// "FIND PLAYERS" — a drop-in button + list for a game's online screen (2026-12-16)
+// ======================================================================
+/**
+ * Adds a "Find players" button to the game's own online screen and keeps it there
+ * across re-renders. Tapping it lists this game's waiting rooms, live; one tap on a
+ * room types its code into the game's code box and presses the game's own Join, so
+ * the game's normal join / lobby / start / reconnect all stay the same. With no
+ * rooms waiting it offers "Make a room and wait" (presses the game's own Create).
+ *
+ *   findPlayers({ online: () => getOnline(), code: "#oCode", join: "#oJoin", create: "#oCreate" })
+ *
+ * online: the createOnline() object, or a function returning it (or a promise of it).
+ * code / join / create: selectors (or functions returning the element) of the game's
+ *   code box, Join button and Create button. after: where the button goes (default:
+ *   right after the Create button). onJoin(code) / onCreate(): use instead of pressing
+ *   the game's buttons. label: button text. Returns a stop function.
+ * Also turns the code box into a number keypad (codes are 2-digit numbers now).
+ */
+export function findPlayers({ online, code, join, create, after, onJoin, onCreate, label = "Find players", root } = {}) {
+  const doc = globalThis.document;
+  if (!doc) return () => {};
+  const pick = (s) => (typeof s === "function" ? s() : s && typeof s === "object" ? s : s ? doc.querySelector(s) : null);
+  const getRoom = async () => (typeof online === "function" ? await online() : online);
+  const MARK = "data-online-find";
+
+  function ensure() {
+    const box = pick(code);
+    if (box && box.getAttribute("inputmode") !== "numeric") {
+      box.setAttribute("inputmode", "numeric");
+      box.setAttribute("autocomplete", "off");
+    }
+    const anchor = pick(after) || pick(create);
+    if (!anchor || !anchor.parentNode) return;
+    const nx = anchor.nextElementSibling;
+    if (nx && nx.hasAttribute(MARK)) return;
+    const b = doc.createElement("button");
+    b.type = "button";
+    b.setAttribute(MARK, "");
+    const like = pick(join) || anchor;
+    b.className = like.className;
+    b.classList.remove("primary");
+    b.textContent = label;
+    b.onclick = (e) => { e.preventDefault(); openSheet(); };
+    anchor.insertAdjacentElement("afterend", b);
+  }
+
+  let sheet = null, stopWatch = null;
+  const closeSheet = () => {
+    if (stopWatch) { stopWatch(); stopWatch = null; }
+    if (sheet) { sheet.remove(); sheet = null; }
+    doc.removeEventListener("keydown", onKey, true);
+  };
+  const onKey = (e) => { if (e.key === "Escape") closeSheet(); };
+  const ago = (ms) => {
+    const m = Math.floor(Math.max(0, Date.now() - ms) / 60000);
+    return m < 1 ? "just now" : m < 60 ? m + " min ago" : Math.floor(m / 60) + " h ago";
+  };
+  const css = {
+    back: "position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.45);display:flex;align-items:flex-end;justify-content:center;padding:16px 16px calc(16px + env(safe-area-inset-bottom,0px));box-sizing:border-box;font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif",
+    card: "background:#1a1e2b;color:#e8eaf0;border:1px solid #2a3042;border-radius:14px;padding:12px 14px;box-shadow:0 8px 24px rgba(0,0,0,.45);width:min(400px,100%);max-height:min(70vh,520px);display:flex;flex-direction:column;gap:10px;box-sizing:border-box",
+    btn: (filled) => "font:inherit;font-weight:600;border-radius:10px;padding:10px 14px;cursor:pointer;" +
+      (filled ? "background:#6ea8fe;color:#0f1117;border:0" : "background:transparent;color:#e8eaf0;border:1px solid #6ea8fe"),
+  };
+  function button(text, filled, fn) {
+    const b = doc.createElement("button");
+    b.type = "button"; b.textContent = text; b.style.cssText = css.btn(filled); b.onclick = fn;
+    return b;
+  }
+  function joinCode(c) {
+    closeSheet();
+    if (onJoin) { onJoin(c); return; }
+    const box = pick(code), jb = pick(join);
+    if (box) {
+      box.value = c;
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+      box.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    if (jb) jb.click();
+  }
+  function makeRoom() {
+    closeSheet();
+    if (onCreate) { onCreate(); return; }
+    const cb = pick(create);
+    if (cb) cb.click();
+  }
+
+  function openSheet() {
+    closeSheet();
+    sheet = doc.createElement("div");
+    sheet.id = "online-find";
+    sheet.style.cssText = css.back;
+    sheet.onclick = (e) => { if (e.target === sheet) closeSheet(); };
+    const card = doc.createElement("div");
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-label", label);
+    card.style.cssText = css.card;
+    const head = doc.createElement("div");
+    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px";
+    const h = doc.createElement("strong");
+    h.textContent = label;
+    h.style.cssText = "font-size:17px";
+    const x = doc.createElement("button");
+    x.type = "button"; x.textContent = "✕"; x.setAttribute("aria-label", "Close");
+    x.style.cssText = "font:inherit;font-size:18px;background:transparent;color:#e8eaf0;border:0;padding:4px 8px;cursor:pointer";
+    x.onclick = closeSheet;
+    head.append(h, x);
+    const list = doc.createElement("div");
+    list.style.cssText = "display:flex;flex-direction:column;gap:8px;overflow-y:auto;min-height:0";
+    const msg = doc.createElement("div");
+    msg.textContent = "Looking…";
+    msg.style.cssText = "color:#9aa3b5";
+    list.append(msg);
+    card.append(head, list);
+    sheet.append(card);
+    doc.body.appendChild(sheet);
+    doc.addEventListener("keydown", onKey, true);
+
+    const show = ({ rooms, error }) => {
+      if (!sheet) return;
+      list.textContent = "";
+      if (error) {
+        const m = doc.createElement("div"); m.textContent = error; m.style.cssText = "color:#f2a3a3";
+        list.append(m);
+        return;
+      }
+      if (!rooms.length) {
+        const m = doc.createElement("div"); m.textContent = "No one is waiting right now.";
+        const mk = button("Make a room and wait", true, makeRoom);
+        list.append(m, mk);
+        return;
+      }
+      for (const r of rooms) {
+        const row = doc.createElement("button");
+        row.type = "button";
+        row.setAttribute("data-room", r.code);
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left;font:inherit;color:#e8eaf0;background:#232838;border:1px solid #2a3042;border-radius:10px;padding:10px 12px;cursor:pointer";
+        const who = doc.createElement("span");
+        who.style.cssText = "min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap";
+        const nm = doc.createElement("strong"); nm.textContent = r.name;
+        const sub = doc.createElement("span");
+        sub.textContent = " · " + (r.seats - r.free) + "/" + r.seats + " seats · " + ago(r.createdAt || r.at);
+        sub.style.cssText = "color:#9aa3b5";
+        who.append(nm, sub);
+        const go = doc.createElement("span");
+        go.textContent = "Join";
+        go.style.cssText = "flex:none;font-weight:600;color:#0f1117;background:#6ea8fe;border-radius:8px;padding:6px 12px";
+        row.append(who, go);
+        row.onclick = () => joinCode(r.code);
+        list.append(row);
+      }
+    };
+    Promise.resolve(getRoom()).then((o) => {
+      if (!sheet) return;
+      if (!o || !o.watchOpen) { show({ rooms: [], error: "Online play couldn't load. Check your internet and try again." }); return; }
+      stopWatch = o.watchOpen(show);
+    }).catch((e) => show({ rooms: [], error: humanError(e) }));
+  }
+
+  ensure();
+  let queued = false;
+  const mo = new MutationObserver(() => {
+    if (queued) return;
+    queued = true;
+    (globalThis.requestAnimationFrame || setTimeout)(() => { queued = false; ensure(); });
+  });
+  mo.observe(pick(root) || doc.body, { childList: true, subtree: true });
+  return () => { mo.disconnect(); closeSheet(); };
+}
+
 function tsMillis(t) { return t && t.toMillis ? t.toMillis() : 0; }
-function newCode() {
+/** A 2-digit room code, 10-99, not one already tried this time (null when all are tried). */
+function newCode(tried = new Set()) {
+  if (tried.size >= 90) return null;
+  const r = new Uint32Array(1);
+  let c;
+  do { globalThis.crypto.getRandomValues(r); c = String(10 + (r[0] % 90)); } while (tried.has(c));
+  tried.add(c);
+  return c;
+}
+/** The old 5-character code: only used if 25 two-digit codes in a row are taken. */
+function longCode() {
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(CODE_LEN));
   let s = "";
   for (const b of bytes) s += CODE_ALPHABET[b % CODE_ALPHABET.length];

@@ -7,6 +7,7 @@
     { "collectionGroup": "actions",  "fieldPath": "expireAt", "indexes": [{ "order": "ASCENDING", "queryScope": "COLLECTION_GROUP" }] },
     { "collectionGroup": "presence", "fieldPath": "expireAt", "indexes": [{ "order": "ASCENDING", "queryScope": "COLLECTION_GROUP" }] },
     { "collectionGroup": "joins",    "fieldPath": "expireAt", "indexes": [{ "order": "ASCENDING", "queryScope": "COLLECTION_GROUP" }] },
+    { "collectionGroup": "open",     "fieldPath": "expireAt", "indexes": [{ "order": "ASCENDING", "queryScope": "COLLECTION" }, { "order": "ASCENDING", "queryScope": "COLLECTION_GROUP" }] },
     { "collectionGroup": "rooms",    "fieldPath": "pubJson",  "indexes": [] },
     { "collectionGroup": "hands",    "fieldPath": "json",     "indexes": [] },
     { "collectionGroup": "host",     "fieldPath": "s",        "indexes": [] },

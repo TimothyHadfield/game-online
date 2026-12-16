@@ -27,6 +27,9 @@ rules_version = '2';
 //      account reads or writes its saved sets (Mystery Face custom people).
 //   8. games/{gameId}/users/{uid}/history/*: the same for finished games
 //      (Catan in-person history), one doc {at, data} per game, at most 200 KB.
+//   9. games/{gameId}/open/*: anyone signed in may list a game's waiting rooms
+//      (host name, seat counts, times only); only the room's host writes them,
+//      and only while the room is in the lobby. Room codes: 10-99 or old 4-8 chars.
 // ============================================================================
 
 service cloud.firestore {
@@ -46,7 +49,7 @@ service cloud.firestore {
 
       function validRoom() {
         return gameId.matches('^[a-z0-9-]{1,32}$')
-            && code.matches('^[A-Z0-9]{4,8}$')
+            && (code.matches('^[1-9][0-9]$') || code.matches('^[A-Z0-9]{4,8}$'))   // 2-digit codes since 2026-12-16; old 5-letter ones still work
             && d().keys().hasOnly(['gameId', 'hostUid', 'uids', 'seats', 'seatUids', 'status',
                                    'options', 'pubJson', 'toAct', 'v', 'hv', 'frames',
                                    'createdAt', 'updatedAt', 'expireAt'])
@@ -154,6 +157,31 @@ service cloud.firestore {
       }
     }
 
+    // ---- 9. "Find players": the open-room board (2026-12-16) ----
+    // games/{gameId}/open/{code} = one small notice per room still in the lobby:
+    // { name: host's name, seats, free, createdAt, at, expireAt }. Nothing else (no uids,
+    // no game state), so listing it shows only what the lobby shows. Only the room's
+    // current host writes it, and only while the room is in the lobby. Rooms themselves
+    // still can't be listed (invariant 4 holds: the board is a separate collection).
+    match /games/{gameId}/open/{code} {
+      function roomPath() { return /databases/$(database)/documents/games/$(gameId)/rooms/$(code); }
+      function roomHost() { return exists(roomPath()) && get(roomPath()).data.hostUid == uid(); }
+      allow list: if signedIn() && gameId.matches('^[a-z0-9-]{1,32}$') && request.query.limit <= 50;
+      allow get:  if false;
+      allow create, update: if signedIn() && roomHost()
+                    && get(roomPath()).data.status == 'lobby'
+                    && d().keys().hasOnly(['name', 'seats', 'free', 'createdAt', 'at', 'expireAt'])
+                    && d().keys().hasAll(['name', 'seats', 'free', 'createdAt', 'at', 'expireAt'])
+                    && d().name is string && d().name.size() >= 1 && d().name.size() <= 20
+                    && d().seats is int && d().seats >= 1 && d().seats <= 12
+                    && d().free is int && d().free >= 0 && d().free <= d().seats
+                    && d().createdAt is timestamp
+                    && d().at == request.time
+                    && expiresSoon();
+      // the host takes it down (start, close); anyone may clear a notice whose room is gone
+      allow delete: if signedIn() && (!exists(roomPath()) || roomHost());
+    }
+
     // ---- 7. a player's saved sets (Mystery Face custom people, 2026-11-06) ----
     // Only that account reads or writes them; anonymous logins (online play without an account)
     // can't save. Firestore caps each doc at 1 MiB; the game keeps photos ~10 KB each.
@@ -193,6 +221,7 @@ service cloud.firestore {
     match /{path=**}/actions/{x}  { allow list, delete: if expired(); }
     match /{path=**}/presence/{x} { allow list, delete: if expired(); }
     match /{path=**}/joins/{x}    { allow list, delete: if expired(); }
+    match /{path=**}/open/{x}     { allow list, delete: if expired(); }
 
     // Anything else is denied.
     match /{document=**} {

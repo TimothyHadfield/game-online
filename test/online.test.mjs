@@ -142,6 +142,58 @@ if (want(12)) {
   await G.o.close();
 }
 
+// 13. Find players + 2-digit codes (2026-12-16): a waiting room shows on the board, a
+// stranger finds it and joins with its code, the notice goes when the room is full / starts.
+if (want(13)) {
+  const H = client("find-host"), G = client("find-guest");
+  const seen = [];
+  const stop = G.o.watchOpen((x) => seen.push(x));
+  const m = await H.o.createRoom({ name: "Hana", seats: ["human", "empty"], options: { handSize: 3 } });
+  assert.equal(m.ok, true, m.message);
+  assert.match(m.code, /^[1-9][0-9]$/, "2-digit code");
+  ok("room code is 2 digits: " + m.code);
+  const listed = await until(() => { const l = seen[seen.length - 1]; return l && l.rooms.find((r) => r.code === m.code); }, "the guest's Find list shows the room", 15000);
+  assert.equal(listed.name, "Hana"); assert.equal(listed.seats, 2); assert.equal(listed.free, 1);
+  assert.deepEqual(Object.keys(listed).sort(), ["at", "code", "createdAt", "free", "name", "seats"]);
+  ok("Find lists it live: Hana, 1/2 seats");
+  const jr = await G.o.joinRoom(m.code, "Gus");
+  assert.equal(jr.ok, true, jr.message);
+  await until(() => H.snap.seats[1].kind === "human", "gus seated");
+  await until(() => { const l = seen[seen.length - 1]; return l && !l.rooms.find((r) => r.code === m.code); }, "full room leaves the list", 15000);
+  ok("one join from the list → seated; the full room drops off the list");
+  stop();
+  await H.o.start();
+  await until(() => G.snap && G.snap.status === "playing" && G.snap.mine, "gus playing");
+  let gone = false;
+  for (let i = 0; i < 40 && !gone; i++) {
+    await env.withSecurityRulesDisabled(async (ctx) => { gone = !(await fsMod.getDoc(fsMod.doc(ctx.firestore(), "games/high-card/open/" + m.code))).exists(); });
+    if (!gone) await wait(250);
+  }
+  assert.equal(gone, true, "notice still there after start");
+  ok("start takes the notice down");
+  await until(() => H.snap.myTurn || G.snap.myTurn, "someone to move");
+  const mover = G.snap.myTurn ? G : H;
+  const mv = await mover.o.act({ card: mover.snap.mine.hand[0] });
+  assert.equal(mv.ok, true, mv.message);
+  ok("a move goes through in the found room");
+  await H.o.close(); await G.o._detach();
+  // Codes are unique per game while a room exists: with 10-59 taken, new rooms get 60-99.
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    for (let c = 10; c < 60; c++) await fsMod.setDoc(fsMod.doc(ctx.firestore(), "games/high-card/rooms/" + c), { gameId: "high-card", hostUid: "zed", uids: ["zed"], status: "finished", expireAt: fsMod.Timestamp.fromMillis(Date.now() + 864e5) });
+  });
+  const codes = [];
+  for (let i = 0; i < 4; i++) {
+    const X = client("uniq-" + i);
+    const r = await X.o.createRoom({ name: "U" + i, seats: ["human", "empty"] });
+    assert.equal(r.ok, true, r.message);
+    codes.push(r.code);
+    await X.o._detach();
+  }
+  assert.ok(codes.every((c) => /^[1-9][0-9]$/.test(c) && +c >= 60), "codes " + codes);
+  assert.equal(new Set(codes).size, codes.length, "duplicate code " + codes);
+  ok("with 10-59 in use, 4 new rooms got free codes " + codes.join(", "));
+}
+
 if (only || PART === "new") { console.log(`\nonline (new checks): ${pass} passed`); await env.cleanup(); process.exit(0); }
 
 
@@ -150,7 +202,7 @@ const A = client("alice"), B = client("bob"), C = client("carol");
 // 1. create + join
 const made = await A.o.createRoom({ name: "Alice", seats: ["human", "empty", "computer"], options: { handSize: 4 } });
 assert.equal(made.ok, true, made.message);
-assert.match(made.code, /^[A-HJ-NP-Z2-9]{5}$/);
+assert.match(made.code, /^[1-9][0-9]$/);   // 2-digit codes since 2026-12-16 (were 5 letters)
 await until(() => A.snap && A.snap.status === "lobby", "alice lobby");
 ok("alice creates room " + made.code);
 await until(() => A.snap.seats[0].online, "alice shows online");

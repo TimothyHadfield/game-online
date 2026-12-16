@@ -182,6 +182,76 @@ const move = (by, seat, extra = {}) => Object.assign({ by, seat, a: { card: 5 },
   await check("carol CANNOT delete a live room", assertFails(deleteDoc(doc(as("carol"), R))));
   await check("carol CANNOT delete a live hand", assertFails(deleteDoc(doc(as("carol"), R + "/hands/bob"))));
 
+  console.log("2-digit room codes (2026-12-16)");
+  await env.clearFirestore();
+  const coupRoom = (host) => Object.assign(newRoom(host), { gameId: "coup" });
+  await check("dave creates room 42", assertSucceeds(setDoc(doc(as("dave"), "games/coup/rooms/42"), coupRoom("dave"))));
+  await check("erin CANNOT take over code 42 while it's live", assertFails(setDoc(doc(as("erin"), "games/coup/rooms/42"), coupRoom("erin"))));
+  await check("erin creates room 42 in ANOTHER game (codes are per game)", assertSucceeds(setDoc(doc(as("erin"), "games/hearts/rooms/42"), newRoom("erin", { gameId: "hearts" }))));
+  await check("code 10 is fine", assertSucceeds(setDoc(doc(as("dave"), "games/coup/rooms/10"), coupRoom("dave"))));
+  await check("code 07 (leading zero) refused", assertFails(setDoc(doc(as("dave"), "games/coup/rooms/07"), coupRoom("dave"))));
+  await check("3-digit code refused", assertFails(setDoc(doc(as("dave"), "games/coup/rooms/123"), coupRoom("dave"))));
+  await check("old 5-letter code still accepted", assertSucceeds(setDoc(doc(as("dave"), "games/coup/rooms/K7M2Q"), coupRoom("dave"))));
+
+  console.log("Find players: the open-room board (2026-12-16)");
+  const O = "games/hearts/open/42", R42 = "games/hearts/rooms/42";
+  const NOTE = (extra = {}) => Object.assign({ name: "Alice", seats: 2, free: 1, createdAt: Timestamp.now(), at: serverTimestamp(), expireAt: soon() }, extra);
+  async function seedOpen(roomPatch = {}) {
+    await env.clearFirestore();
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, R42), Object.assign(ROOM(), { status: "lobby", v: 0, toAct: [], pubJson: "null" }, roomPatch));
+      await setDoc(doc(db, R42 + "/hands/alice"), { json: "[1,2]", v: 1, expireAt: soon() });
+      await setDoc(doc(db, R42 + "/host/state"), { s: "{secret}", v: 1, expireAt: soon() });
+      await setDoc(doc(db, O), { name: "Alice", seats: 2, free: 1, createdAt: Timestamp.now(), at: Timestamp.now(), expireAt: soon() });
+      await setDoc(doc(db, "games/coup/rooms/55"), Object.assign(ROOM(), { gameId: "coup", status: "lobby" }));
+      await setDoc(doc(db, "games/coup/open/55"), { name: "Dave", seats: 4, free: 3, createdAt: Timestamp.now(), at: Timestamp.now(), expireAt: soon() });
+    });
+  }
+  const openQ = (db, game = "hearts", n = 50) => query(collection(db, `games/${game}/open`), limit(n));
+  await seedOpen();
+  await check("host alice posts her lobby room on the board", assertSucceeds(setDoc(doc(as("alice"), O), NOTE())));
+  await check("host alice updates the free-seat count", assertSucceeds(setDoc(doc(as("alice"), O), NOTE({ free: 0 }))));
+  await check("seated bob (not host) CANNOT post the room", assertFails(setDoc(doc(as("bob"), O), NOTE())));
+  await check("stranger carol CANNOT post alice's room", assertFails(setDoc(doc(as("carol"), O), NOTE())));
+  await check("carol CANNOT post a room that doesn't exist", assertFails(setDoc(doc(as("carol"), "games/hearts/open/77"), NOTE())));
+  await check("notice CANNOT carry uids or other fields", assertFails(setDoc(doc(as("alice"), O), NOTE({ uids: ["alice", "bob"] }))));
+  await check("notice CANNOT carry game state", assertFails(setDoc(doc(as("alice"), O), NOTE({ pubJson: "{}" }))));
+  await check("notice CANNOT backdate its time", assertFails(setDoc(doc(as("alice"), O), NOTE({ at: Timestamp.fromMillis(Date.now() - 3600e3) }))));
+  await check("notice CANNOT claim more free seats than seats", assertFails(setDoc(doc(as("alice"), O), NOTE({ free: 3 }))));
+  await check("notice CANNOT be missing fields", assertFails(setDoc(doc(as("alice"), O), { name: "Alice", at: serverTimestamp(), expireAt: soon() })));
+  await check("notice CANNOT live past 3 days", assertFails(setDoc(doc(as("alice"), O), NOTE({ expireAt: Timestamp.fromMillis(Date.now() + 10 * 864e5) }))));
+  await check("carol lists the waiting rooms of hearts", assertSucceeds(getDocs(openQ(as("carol")))));
+  {
+    await check("…and gets hearts' room 42 only, with lobby fields only", (async () => {
+      const s = await getDocs(openQ(as("carol")));
+      const ids = s.docs.map((x) => x.id).join(","), keys = s.docs.length ? Object.keys(s.docs[0].data()).sort().join(",") : "";
+      if (ids !== "42") throw new Error("got " + ids);
+      if (keys !== "at,createdAt,expireAt,free,name,seats") throw new Error("keys " + keys);
+    })());
+    await check("listing coup's board shows coup's room, not hearts'", (async () => { const c = await getDocs(openQ(as("carol"), "coup")); if (c.docs.map((x) => x.id).join(",") !== "55") throw new Error("got " + c.docs.map((x) => x.id)); })());
+  }
+  await check("signed-out user CANNOT list the board", assertFails(getDocs(openQ(anon()))));
+  await check("board CANNOT be listed without a limit", assertFails(getDocs(collection(as("carol"), "games/hearts/open"))));
+  await check("board CANNOT be listed 100 at a time", assertFails(getDocs(openQ(as("carol"), "hearts", 100))));
+  await check("all games' boards at once (collection group) CANNOT be listed", assertFails(getDocs(query(collectionGroup(as("carol"), "open"), limit(50)))));
+  await check("rooms themselves still CANNOT be listed, even lobby ones", assertFails(getDocs(query(collection(as("carol"), "games/hearts/rooms"), where("status", "==", "lobby"), limit(50)))));
+  await check("other-game rooms CANNOT be listed either", assertFails(getDocs(query(collection(as("carol"), "games/coup/rooms"), where("status", "==", "lobby"), limit(50)))));
+  await check("signed-out user CANNOT list rooms", assertFails(getDocs(query(collection(anon(), "games/hearts/rooms"), limit(50)))));
+  await check("carol still CANNOT read the host's full state of a listed room", assertFails(getDoc(doc(as("carol"), R42 + "/host/state"))));
+  await check("carol still CANNOT read a hand in a listed room", assertFails(getDoc(doc(as("carol"), R42 + "/hands/alice"))));
+  await check("carol CANNOT take a notice down", assertFails(deleteDoc(doc(as("carol"), O))));
+  await check("host takes the notice down", assertSucceeds(deleteDoc(doc(as("alice"), O))));
+  await seedOpen({ status: "playing" });
+  await check("host CANNOT post a room that has started", assertFails(setDoc(doc(as("alice"), O), NOTE())));
+  await check("host takes a started room's notice down", assertSucceeds(deleteDoc(doc(as("alice"), O))));
+  await seedOpen();
+  await env.withSecurityRulesDisabled(async (ctx) => { await deleteDoc(doc(ctx.firestore(), R42)); });
+  await check("anyone clears a notice whose room is gone", assertSucceeds(deleteDoc(doc(as("carol"), O))));
+  await check("signed-out user CANNOT clear notices", assertFails(deleteDoc(doc(anon(), "games/coup/open/55"))));
+  await env.withSecurityRulesDisabled(async (ctx) => { await setDoc(doc(ctx.firestore(), "games/coup/open/66"), { name: "Old", seats: 2, free: 1, createdAt: Timestamp.now(), at: Timestamp.now(), expireAt: Timestamp.fromMillis(Date.now() - 3600e3) }); });
+  await check("sweep lists expired notices across games", assertSucceeds(getDocs(query(collectionGroup(as("carol"), "open"), where("expireAt", "<", Timestamp.now()), limit(25)))));
+
   console.log("Saved sets on a player's account (Mystery Face custom people)");
   await env.clearFirestore();
   const acct = (u) => env.authenticatedContext(u, { firebase: { sign_in_provider: "password" } }).firestore();
