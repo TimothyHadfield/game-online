@@ -200,6 +200,15 @@ Keep games under it:
 
 ## Changelog
 
+- **2026-12-18 — Rules block 11: Friends on the Hub (no game change).** Tim: "something with making friends
+  and whatnot would also be nice". `codes/{CODE}` (6 letters, no I/O; get only, never listed; made once, in the
+  same batch as `profiles/{uid}.code`, which can't change afterwards), `friendships/{a_b}` (sorted uids; asked
+  by one member as `pending`, answered `accepted`/`declined` only by the other; a decline can't be rewritten or
+  cleared by the asker; listed only with `members array-contains` own uid), `summaries/{uid}` (owner writes,
+  ≤ 20,000-character `data`; read by the owner or an accepted friend via `get()` of the pair doc).
+  `test/friends.rules.test.js`: 58 checks, 17 failed on the old rules; full rules suites 158 + 44 + 58 pass.
+  No new index (array-contains on one field is automatic).
+
 - **2026-12-16 — Find players + 2-digit codes. Re-copy `online.js` and wire the button.**
   Tim: "find user" button because so few people are online; codes "only like 2 digit numbers".
   New: `findPlayers({...})` (drop-in button + live list), `online.watchOpen(cb)`, the open-room board

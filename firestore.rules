@@ -32,6 +32,8 @@ rules_version = '2';
 //      and only while the room is in the lobby. Room codes: 10-99 or old 4-8 chars.
 //  10. games/{gameId}/users/{uid}/log/*, backup/{uid}: only that account (never anonymous) reads or
 //      writes its game-log backup; nobody deletes it. profiles/{uid}: any account reads, owner writes.
+//  11. Friends: codes/{code} fetched by code only, one per player; friendships/{a_b} asked by one member,
+//      answered only by the other; summaries/{uid} read only by the owner and accepted friends.
 // ============================================================================
 
 service cloud.firestore {
@@ -244,7 +246,7 @@ service cloud.firestore {
     // (for Friends later), written only by its owner. Never listed (no browsing other players).
     match /profiles/{u} {
       function validProfile() {
-        return d().keys().hasOnly(['name', 'avatar', 'photo', 'createdAt', 'updatedAt'])
+        return d().keys().hasOnly(['name', 'avatar', 'photo', 'code', 'createdAt', 'updatedAt'])
             && d().keys().hasAll(['name', 'createdAt', 'updatedAt'])
             && d().name is string && d().name.size() >= 1 && d().name.size() <= 20
             && (!('avatar' in d()) || (d().avatar is string && d().avatar.size() <= 20))
@@ -253,8 +255,58 @@ service cloud.firestore {
       }
       allow get: if account();
       allow list, delete: if false;
-      allow create: if account() && u == uid() && validProfile() && d().createdAt == request.time;
-      allow update: if account() && u == uid() && validProfile() && d().createdAt == resource.data.createdAt;
+      allow create: if account() && u == uid() && validProfile() && d().createdAt == request.time && !('code' in d());
+      // code (the friend code, block 11) can be set once and never changed: one code per player
+      allow update: if account() && u == uid() && validProfile() && d().createdAt == resource.data.createdAt
+                    && (('code' in resource.data) ? d().code == resource.data.code
+                                                  : (!('code' in d()) || (d().code is string && d().code.matches('^[A-HJ-NP-Z]{6}$'))));
+    }
+
+    // ---- 11. Friends (Hub, 2026-12-18; docs/friends-elo-plan.md "REVISED", phase 3a) ----
+    // codes/{CODE} = { uid, at }: a friend code points at its player. Fetched by code, never listed (no
+    // browsing players). Made once, together with profiles/{uid}.code in one batch; never changed or deleted.
+    match /codes/{c} {
+      allow get: if account();
+      allow list, update, delete: if false;
+      allow create: if account() && c.matches('^[A-HJ-NP-Z]{6}$')
+                    && d().keys().hasOnly(['uid', 'at']) && d().uid == uid() && d().at == request.time
+                    && getAfter(/databases/$(database)/documents/profiles/$(uid())).data.code == c;
+    }
+    // friendships/{a_b} (a < b, the two uids) = { members: [a, b], by, status, at }. The asker makes it
+    // 'pending'; only the other one answers (accepted or declined, nothing else changes). A declined doc
+    // stays, so the asker can't ask again and again; only the one who declined can clear it. Either one
+    // removes a pending or accepted friendship. Listed only by a member (where members array-contains uid).
+    match /friendships/{f} {
+      function pairId(m) { return m[0] + '_' + m[1]; }
+      allow get: if account() && uid() in f.split('_') && (resource == null || uid() in resource.data.members);
+      allow list: if account() && uid() in resource.data.members;
+      allow create: if account()
+                    && d().keys().hasOnly(['members', 'by', 'status', 'at']) && d().keys().hasAll(['members', 'by', 'status', 'at'])
+                    && d().members is list && d().members.size() == 2
+                    && d().members[0] is string && d().members[1] is string && d().members[0] < d().members[1]
+                    && f == pairId(d().members)
+                    && d().by == uid() && uid() in d().members
+                    && d().status == 'pending' && d().at == request.time;
+      allow update: if account() && uid() in resource.data.members && uid() != resource.data.by
+                    && resource.data.status == 'pending'
+                    && d().status in ['accepted', 'declined']
+                    && touches(['status']);
+      allow delete: if account() && uid() in resource.data.members
+                    && (resource.data.status != 'declined' || uid() != resource.data.by);
+    }
+    // summaries/{uid} = { name, avatar?, data, updatedAt }: what friends see (per game played / wins / rating,
+    // the last few results; data = JSON text, at most 20,000 characters). Owner writes; owner or an accepted
+    // friend reads (one get() of the pair's friendship doc). Never listed.
+    match /summaries/{u} {
+      function pairPath() { return /databases/$(database)/documents/friendships/$(uid() < u ? uid() + '_' + u : u + '_' + uid()); }
+      allow get: if account() && (u == uid() || get(pairPath()).data.status == 'accepted');
+      allow list, delete: if false;
+      allow create, update: if account() && u == uid()
+                    && d().keys().hasOnly(['name', 'avatar', 'data', 'updatedAt']) && d().keys().hasAll(['name', 'data', 'updatedAt'])
+                    && d().name is string && d().name.size() >= 1 && d().name.size() <= 20
+                    && (!('avatar' in d()) || (d().avatar is string && d().avatar.size() <= 20))
+                    && d().data is string && d().data.size() <= 20000
+                    && d().updatedAt == request.time;
     }
 
     // ---- 5. self-cleaning (TTL policies need billing, so the clients sweep) ----
