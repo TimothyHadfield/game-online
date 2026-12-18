@@ -30,6 +30,8 @@ rules_version = '2';
 //   9. games/{gameId}/open/*: anyone signed in may list a game's waiting rooms
 //      (host name, seat counts, times only); only the room's host writes them,
 //      and only while the room is in the lobby. Room codes: 10-99 or old 4-8 chars.
+//  10. games/{gameId}/users/{uid}/log/*, backup/{uid}: only that account (never anonymous) reads or
+//      writes its game-log backup; nobody deletes it. profiles/{uid}: any account reads, owner writes.
 // ============================================================================
 
 service cloud.firestore {
@@ -208,6 +210,51 @@ service cloud.firestore {
                     && d().keys().hasOnly(['at', 'data'])
                     && d().at is number
                     && d().data is string && d().data.size() <= 200000;
+    }
+
+    // ---- 10. cloud backup of every game's log (_profile kit 2.1, 2026-12-18) ----
+    // Tim 2026-12-15: no data lost to Safari's 7-day wipe, and no manual export. Signed in with a real
+    // account (never anonymous), a player's log is packed into month chunks + one stats doc, readable
+    // and writable only by that account. Nothing here can be deleted by a client: backups stay.
+    function account() { return signedIn() && request.auth.token.firebase.sign_in_provider != 'anonymous'; }
+    match /games/{gameId}/users/{u}/log/{chunk} {
+      function owner() { return account() && u == uid() && gameId.matches('^[a-z0-9-]{1,32}$'); }
+      allow read: if owner();   // get + list (the kit asks for docs changed since its last visit)
+      allow create, update: if owner()
+                    && (chunk == 'stats' || chunk.matches('^[0-9]{4}-[0-9]{2}(_[0-9]{1,2})?$'))
+                    && d().keys().hasOnly(['data', 'n', 'more', 'by', 'updatedAt'])
+                    && d().keys().hasAll(['data', 'updatedAt'])
+                    && d().data is string && d().data.size() <= 700000
+                    && (!('n' in d()) || (d().n is int && d().n >= 0 && d().n <= 20000))
+                    && (!('more' in d()) || (d().more is int && d().more >= 0 && d().more <= 20))
+                    && (!('by' in d()) || (d().by is string && d().by.size() <= 24))
+                    && d().updatedAt == request.time;
+      allow delete: if false;
+    }
+    // backup/{uid} = { games: [game ids with a backup], updatedAt }: private list, so a wiped device finds every game
+    match /backup/{u} {
+      allow get: if account() && u == uid();
+      allow list, delete: if false;
+      allow create, update: if account() && u == uid()
+                    && d().keys().hasOnly(['games', 'updatedAt'])
+                    && d().games is list && d().games.size() <= 200
+                    && d().updatedAt == request.time;
+    }
+    // profiles/{uid} = { name, avatar?, photo?, createdAt, updatedAt }: seen by signed-in account holders
+    // (for Friends later), written only by its owner. Never listed (no browsing other players).
+    match /profiles/{u} {
+      function validProfile() {
+        return d().keys().hasOnly(['name', 'avatar', 'photo', 'createdAt', 'updatedAt'])
+            && d().keys().hasAll(['name', 'createdAt', 'updatedAt'])
+            && d().name is string && d().name.size() >= 1 && d().name.size() <= 20
+            && (!('avatar' in d()) || (d().avatar is string && d().avatar.size() <= 20))
+            && (!('photo' in d()) || (d().photo is string && d().photo.size() <= 500 && d().photo.matches('^https://.*')))
+            && d().updatedAt == request.time;
+      }
+      allow get: if account();
+      allow list, delete: if false;
+      allow create: if account() && u == uid() && validProfile() && d().createdAt == request.time;
+      allow update: if account() && u == uid() && validProfile() && d().createdAt == resource.data.createdAt;
     }
 
     // ---- 5. self-cleaning (TTL policies need billing, so the clients sweep) ----
