@@ -157,5 +157,54 @@ await check("a 2-player game of 3-move turns costs under 6.5 writes per turn (wa
   assert.ok(w / turns < 6.5, `${w} writes for ${turns} turns`);
 });
 
+// ---- 2026-12-30: one name per game (codes repeat), invite links, no computer in a rated game
+const always42 = async (fn) => {
+  const real = crypto.getRandomValues; crypto.getRandomValues = (a) => { a.fill(32); return a; };
+  try { return await fn(); } finally { crypto.getRandomValues = real; }
+};
+await check("two rooms in a row on code 42: both players see the same matchId, and the second room has a new one", () => always42(async () => {
+  const T = await table({ seats: ["human", "empty"] });
+  const { H, G, drive, clock } = T;
+  const a = [H.snap.matchId, G.snap.matchId, H.snap.code];
+  await drive(H.o.close()); await clock.run(() => false, 5000);
+  const two = await drive(H.o.createRoom({ name: "Hana", seats: ["human", "empty"] }));
+  await clock.run(() => H.snap.matchId && H.snap.status === "lobby", 5000);
+  const b = [H.snap.matchId, two.code];
+  await T.done();
+  assert.equal(a[2], "42"); assert.equal(b[1], "42");
+  assert.match(String(a[0]), /^count_42_\d{13}$/); assert.equal(a[0], a[1]);
+  assert.match(String(b[0]), /^count_42_\d{13}$/); assert.notEqual(a[0], b[0]);
+}));
+await check("an invite link to a code that now belongs to another room is refused; the right one gets in", () => always42(async () => {
+  const T = await table({ seats: ["human", "empty"] });
+  const { H, G, drive, clock } = T;
+  const old = H.snap.createdAt;
+  await drive(H.o.close()); await clock.run(() => false, 5000);
+  await drive(H.o.createRoom({ name: "Hana", seats: ["human", "empty"] }));
+  await clock.run(() => H.snap.status === "lobby", 5000);
+  const now2 = H.snap.createdAt;
+  const no = await drive(G.o.joinRoom("42", "Gus", { made: old }));
+  const seats1 = H.snap.seats[1].kind;
+  const yes = await drive(G.o.joinRoom("42", "Gus", { made: now2 }));
+  await T.done();
+  assert.ok(old && now2 && old !== now2);
+  assert.deepEqual([no.ok, no.message, seats1], [false, "That invite is for an old room.", "empty"]);
+  assert.equal(yes.ok, true);
+}));
+await check("noTakeover(): an away player's seat never goes to a computer in this room; the next room is normal again", async () => {
+  for (const rated of [true, false]) {
+    const T = await table({ seats: ["human", "empty"] });
+    const { H, G, act, clock, drive } = T;
+    if (rated) H.o.noTakeover();
+    await act(H, { add: 1 }); await act(H, { end: true });
+    await clock.run(() => G.snap.myTurn, 10000);
+    await drive(G.o._detach());
+    await clock.run(() => H.snap.seats[1].kind === "computer", 400000);
+    const kind = H.snap.seats[1].kind;
+    await T.done();
+    assert.equal(kind, rated ? "human" : "computer");
+  }
+});
+
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);

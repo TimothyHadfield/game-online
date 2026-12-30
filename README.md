@@ -200,6 +200,15 @@ Keep games under it:
 
 ## Changelog
 
+- **2026-12-30 — `matchId`, invite links, `noTakeover()`. Re-copy when a game needs them (nothing old changes).**
+  Codes 10–99 repeat, so `snap.code` is not a name for a game: use **`snap.matchId`** (`<gameId>_<code>_<room's
+  createdAt ms>`, "" until the server has dated the room; also `snap.createdAt`) as the stats kit's `begin({ key })`
+  and in every "seen this game already" check. Invite: `shareInvite(snap, "Hearts", button)` in the lobby shares
+  `?join=42&t=…`; at boot `readInvite()` gives `{ code, made }` or null; pass it on as `joinRoom(code, name, { made })`,
+  which refuses a room that isn't that one ("That invite is for an old room."). `online.noTakeover()` = no computer in
+  an away player's seat for this room (rated games; no write; each player's page calls it). v2.test.mjs: 3 new checks,
+  failed on the old online.js.
+
 - **2026-12-18 — Rules block 11: Friends on the Hub (no game change).** Tim: "something with making friends
   and whatnot would also be nice". `codes/{CODE}` (6 letters, no I/O; get only, never listed; made once, in the
   same batch as `profiles/{uid}.code`, which can't change afterwards), `friendships/{a_b}` (sorted uids; asked
