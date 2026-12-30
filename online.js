@@ -359,7 +359,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (vw.over) status = "finished";
     else if (replay || (vw === progress && status === "finished")) status = "playing";
     // Friends no longer hear each other's heartbeats (quota): only the host's and their own.
-    const knows = (uid) => actingHost || uid === room.hostUid || uid === me;
+    const knows = (uid) => !uid || actingHost || uid === room.hostUid || uid === me;
     return {
       mode: "online", code, status, createdAt: madeAt(), matchId: matchId(),
       seats: room.seats.map((s) => ({ kind: s.kind, name: s.name, online: s.kind === "computer" || (s.kind === "human" && (uid0(s.uid) === me || (knows(s.uid) ? isOnline(s.uid) || (s.uid === room.hostUid && hostHere()) : true))), isHost: s.uid === room.hostUid && !!s.uid, open: !!s.open, auto: isAuto(s) })),
@@ -905,7 +905,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
         let uids = room.uids.slice();
         if (j.leave) {
           const i = room.seatUids.indexOf(uid);
-          if (i >= 0) seats[i] = room.status === "lobby" ? { kind: "empty", name: "", uid: "" } : { kind: "computer", name: ownName(seats[i]) + " (computer)", uid: "" };
+          // The game is over: nobody plays the seat any more, so the result keeps the name of whoever finished it.
+          if (i >= 0) seats[i] = room.status === "lobby" ? { kind: "empty", name: "", uid: "" }
+            : room.status === "finished" ? Object.assign({}, seats[i], { uid: "" })
+            : { kind: "computer", name: ownName(seats[i]) + " (computer)", uid: "" };
           uids = uids.filter((u) => u !== uid);
         } else if (uids.includes(uid)) {
           // A member whose seat a computer is playing asks for it back.

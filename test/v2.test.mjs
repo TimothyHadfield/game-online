@@ -206,5 +206,22 @@ await check("noTakeover(): an away player's seat never goes to a computer in thi
   }
 });
 
+await check("a guest who leaves after the end keeps their name and stays a person; in the middle a computer takes the seat", async () => {
+  for (const over of [true, false]) {
+    const T = await table({ seats: ["human", "empty"] });
+    const { H, G, act, clock, drive } = T;
+    for (let i = 0; over && i < 200 && H.snap.status !== "finished"; i++) {
+      for (const c of [H, G]) if (c.snap.myTurn) await act(c, c.snap.pub.adds >= 2 ? { end: true } : { add: 2 });
+      await clock.run(() => false, 1000);
+    }
+    assert.equal(H.snap.status, over ? "finished" : "playing");
+    await drive(G.o.leave());
+    await clock.run(() => false, 10000);
+    const s = H.snap.seats[1];
+    await T.done();
+    assert.deepEqual([s.name, s.kind, s.online], over ? ["Gus", "human", false] : ["Gus (computer)", "computer", true]);
+  }
+});
+
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);

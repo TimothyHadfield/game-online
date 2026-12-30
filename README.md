@@ -200,6 +200,11 @@ Keep games under it:
 
 ## Changelog
 
+- **2026-12-30 (later) — a guest who leaves after the end keeps their name. Stamp a77165e1. Re-copy `online.js`.**
+  Before, the host's page gave the seat of anyone who left a finished game to a computer, so the loser read "Ben
+  (computer) wins". Now the seat keeps its name and kind and just shows as away. Leaving in the middle still hands the
+  seat to a computer. v2.test.mjs: 1 new check, failed on the old online.js.
+
 - **2026-12-30 — `matchId`, invite links, `noTakeover()`. Re-copy when a game needs them (nothing old changes).**
   Codes 10–99 repeat, so `snap.code` is not a name for a game: use **`snap.matchId`** (`<gameId>_<code>_<room's
   createdAt ms>`, "" until the server has dated the room; also `snap.createdAt`) as the stats kit's `begin({ key })`
