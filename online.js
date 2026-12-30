@@ -895,7 +895,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     for (const u of hostSubs) { try { u(); } catch (e) {} }
     hostSubs = []; actingHost = false; hostState = null; joinsSnap = null; hostView = null;
     clearTimeout(botTimer); botTimer = null;
-    clearTimeout(holdTimer); holdTimer = null; frames = [];
+    clearTimeout(holdTimer); holdTimer = null; frames = []; saveFails = 0; saveSaid = false;
     if (was && room) { roomSeen = true; shownV = room.v || 0; listenPresence(); }
     handled.clear();          // a later spell as host re-reads any notes still waiting
     if (requests.length) { requests = []; renderPrompt(); }
@@ -1140,7 +1140,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     hv[uid] = ver;
     try {
       await F.setDoc(P.hand(uid), { json, v: ver, pub: JSON.stringify(game.publicView(hostState) ?? null), toAct: over ? [] : game.toAct(hostState), expireAt: expireAt() });
-    } catch (e) { delete lastHand[uid]; problem(e); retryFlush(); }
+    } catch (e) { delete lastHand[uid]; saveFailed(e); }
   }
   let hv = {};             // host: uid -> version of the hand doc last written
 
@@ -1173,8 +1173,22 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     room = Object.assign({}, room, upd);
     const unsent = frames;
     frames = []; flushedToAct = toAct.slice(); lastFlushAt = Date.now();
-    try { await b.commit(); if (syncErr) { syncErr = null; changed(); } return true; }
-    catch (e) { lastHand = {}; frames = unsent.concat(frames); problem(e); retryFlush(); return false; }
+    try { await b.commit(); saveFails = 0; saveSaid = false; if (syncErr) { syncErr = null; changed(); } return true; }
+    catch (e) { lastHand = {}; frames = unsent.concat(frames); saveFailed(e); return false; }
+  }
+  /**
+   * A host write was refused: snap.problem stands until a save gets through, and "error" says it ONCE per outage
+   * (2026-12-30: most games only show "error", so a host whose saves failed saw nothing). A first "permission denied"
+   * waits for the retry: a phone that slept may simply not know yet that someone else hosts now.
+   */
+  let saveFails = 0, saveSaid = false;
+  function saveFailed(e) {
+    saveFails++;
+    problem(e);
+    retryFlush();
+    if (saveSaid || (denied(e) && saveFails < 2)) return;
+    saveSaid = true;
+    ev.emit("error", syncErr);
   }
   /** A host write failed: try the whole table again in 5 s until it gets through (the banner stays up). */
   function retryFlush() {
@@ -1284,7 +1298,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       if (await flush({ seats, seatUids: room.seatUids, options: opts }) === false) {
         // the game never reached the server: back to the lobby, and say why
         const why = syncErr;
-        clearTimeout(retryTimer); retryTimer = null; syncErr = null;
+        clearTimeout(retryTimer); retryTimer = null; syncErr = null; saveFails = 0; saveSaid = false;
         room = before; hostState = null; frames = []; hostView = null;
         changed();
         return { ok: false, message: "The game didn't start: " + why };

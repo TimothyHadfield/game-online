@@ -121,7 +121,10 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
   async function commit(db, ops) {
     const uid = uidOf(db);
     await sleep(LAT);
-    for (const o of ops) { o.uid = uid; o.kind = kindOf(o.path); checkWrite(uid, o); }
+    for (const o of ops) { o.uid = uid; o.kind = kindOf(o.path); }
+    const no = sdk.refuse && sdk.refuse(uid, ops);   // a test's own outage: an error code, e.g. "resource-exhausted"
+    if (no) throw Object.assign(new Error(no), { code: no });
+    for (const o of ops) checkWrite(uid, o);
     if (ops.some((o) => o.type === "update" && !store.has(o.path))) throw Object.assign(new Error("No document to update"), { code: "not-found" });
     const b = B(uid);
     b.reads += ruleReadsFor(ops);
@@ -226,7 +229,7 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
     getAuth: (a) => a.auth, connectAuthEmulator() {},
     async signInAnonymously(au) { au.currentUser = { uid: "u" + (++uidSeq) }; return { user: au.currentUser }; },
   };
-  const sdk = { app, auth, firestore, bill, tag, store, rulesCheckUpdatedAt: false,
+  const sdk = { app, auth, firestore, bill, tag, store, rulesCheckUpdatedAt: false, refuse: null,
     totals() { const t = { writes: 0, deletes: 0, reads: 0 }; for (const b of Object.values(bill)) for (const k in t) t[k] += b[k]; return t; } };
   return sdk;
 }

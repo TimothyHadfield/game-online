@@ -200,6 +200,13 @@ Keep games under it:
 
 ## Changelog
 
+- **2026-12-30 (night) — a host whose saves are refused is told. Stamp 7fa634ee. Re-copy `online.js`.**
+  When the host's saves fail (for example the free daily limit is used up), "error" is emitted once per outage with the
+  same plain message as `snap.problem`, and again only after a save got through and a new one failed. `snap.problem` and
+  the 5 s retries are unchanged. A first "permission denied" waits for one retry: a phone that slept may not know yet
+  that someone else hosts. A game that toasts `snap.problem` itself should stop, or it may say it twice.
+  v2.test.mjs: 4 new checks, 3 failed on the old online.js.
+
 - **2026-12-30 (evening) — the host can leave without spoiling anything. Stamp f6b7aa0c. Re-copy `online.js`.**
   After the end: the host's Leave or New game deleted the room, which wiped the result off the friend's screen. Now the
   finished room is handed to a friend who is still there, and a page whose finished room is deleted anyway (a host with an

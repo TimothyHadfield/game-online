@@ -284,5 +284,82 @@ await check("a room closed in the lobby still says so; two taps on Leave are one
   assert.deepEqual([both.map((x) => x.ok), e], [[true, true], []]);
 });
 
+// ---- 2026-12-30: the host's saves are refused (the free daily limit is used up): said once per outage
+const QUOTA = /free online quota is used up/;
+const refuseHost = (T, code = "resource-exhausted", kinds = ["room", "hands", "host"]) => {
+  const uid = T.H.o.uid; let n = 0;
+  T.sdk.refuse = (u, ops) => (u === uid && ops.some((o) => kinds.includes(o.kind)) ? (n++, code) : null);
+  return () => n;
+};
+await check("saves refused: one error for the whole outage, cleared by the first save that works; the next outage is said again", async () => {
+  const T = await table({ seats: ["human", "empty", "computer", "computer"] });
+  const { H, G, act, clock, sdk } = T;
+  const out = [];
+  for (let k = 0; k < 2; k++) {
+    await clock.run(() => H.snap.myTurn, 60000);
+    const tries = refuseHost(T), e0 = H.errors.length;
+    await act(H, { add: 1 }); await act(H, { end: true });
+    await clock.run(() => false, 22000);
+    const down = [H.errors.slice(e0), tries(), H.snap.problem];
+    sdk.refuse = null;
+    await clock.run(() => !H.snap.problem, 10000);
+    await clock.run(() => G.snap.myTurn, 10000);
+    out.push([...down, H.snap.problem, H.errors.length - e0, G.snap.myTurn]);
+    await act(G, { add: 1 }); await act(G, { end: true });
+  }
+  const g = G.errors.slice();
+  await T.done();
+  for (const [errs, tries, during, after, total, friend] of out) {
+    assert.ok(tries >= 4, "only " + tries + " tries");
+    assert.match(String(during), QUOTA); assert.equal(after, null);
+    assert.equal(errs.length, 1, `${errs.length} errors in ${tries} tries`); assert.match(errs[0], QUOTA);
+    assert.deepEqual([total, friend], [1, true]);
+  }
+  assert.deepEqual(g, [], "the friend's phone has nothing to say");
+});
+await check("the answer to a friend's move refused (one private doc): said once too", async () => {
+  const T = await table({ seats: ["human", "empty"] });
+  const { H, G, act, clock, sdk } = T;
+  await act(H, { add: 1 }); await act(H, { end: true });
+  await clock.run(() => G.snap.myTurn, 10000);
+  const tries = refuseHost(T);
+  await act(G, { add: 2 });
+  await clock.run(() => false, 17000);
+  const errs = H.errors.slice(), n = tries();
+  sdk.refuse = null;
+  await clock.run(() => !H.snap.problem, 10000);
+  const end = [H.snap.problem, H.errors.length];
+  await T.done();
+  assert.ok(n >= 3); assert.equal(errs.length, 1, errs.length + " errors"); assert.match(errs[0], QUOTA);
+  assert.deepEqual(end, [null, 1]);
+});
+await check("a Start that is refused says so each time it's pressed, and never retries by itself", async () => {
+  const T = await table({ seats: ["human", "empty"] });
+  const { H, drive, clock } = T;
+  await drive(H.o.close()); await clock.run(() => false, 2000);
+  await drive(H.o.createRoom({ name: "Hana", seats: ["human", "computer"] }));
+  await clock.run(() => H.snap.status === "lobby", 5000);
+  const e0 = H.errors.length, tries = refuseHost(T, "resource-exhausted", ["host"]), said = [];
+  for (let k = 0; k < 2; k++) {
+    const r = await drive(H.o.start()); await clock.run(() => false, 12000);
+    said.push([r.ok, /^The game didn't start: The free online quota/.test(r.message), H.errors.length - e0, tries(), H.snap.status]);
+  }
+  await T.done();
+  assert.deepEqual(said, [[false, true, 1, 1, "lobby"], [false, true, 2, 2, "lobby"]]);
+});
+await check("a phone that lost the hosting while it slept: its refused save is not an outage, so no message", async () => {
+  const T = await table({ seats: ["human", "empty"] });
+  const { H, G, clock, sdk } = T;
+  await T.act(H, { add: 1 });
+  const p = [...sdk.store.keys()].find((k) => /\/rooms\/[^/]+$/.test(k)), room = sdk.store.get(p);
+  sdk.store.set(p, Object.assign({}, room, { hostUid: G.o.uid }));   // the takeover it hasn't heard of yet
+  await T.act(H, { end: true });
+  await clock.run(() => false, 1000);
+  const errs = H.errors.slice(), refused = !!H.snap.problem;
+  await T.done();
+  assert.equal(refused, true, "the save wasn't refused: the check proves nothing");
+  assert.deepEqual(errs, []);
+});
+
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);
