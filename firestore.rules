@@ -34,6 +34,8 @@ rules_version = '2';
 //      writes its game-log backup; nobody deletes it. profiles/{uid}: any account reads, owner writes.
 //  11. Friends: codes/{code} fetched by code only, one per player; friendships/{a_b} asked by one member,
 //      answered only by the other; summaries/{uid} read only by the owner and accepted friends.
+//  12. matches/{id}: a game between two accepted friends; each writes only their own entry and their own
+//      result, once; read only by the two of them; never deleted.
 // ============================================================================
 
 service cloud.firestore {
@@ -307,6 +309,56 @@ service cloud.firestore {
                     && (!('avatar' in d()) || (d().avatar is string && d().avatar.size() <= 20))
                     && d().data is string && d().data.size() <= 20000
                     && d().updatedAt == request.time;
+    }
+
+    // ---- 12. Games between two friends: head-to-head and the friend rating (2026-12-30, friends-elo-plan phase 4) ----
+    // matches/{game_code_roomCreatedAt} = { game, code, v (rule set), std (may count for the rating), members: [a, b],
+    //   p: { a: { seat, r (rating before), n (rated games before), say? }, b: {...} }, createdAt, updatedAt }.
+    // The first player makes it with only themselves; the second must be their accepted friend and come within a minute.
+    // Then each adds their own result once ('say': w, l or d). It counts only when both say the same thing, and that
+    // is worked out by the reader. Nobody can write for the other one, change a result, or delete. Strangers, guests
+    // and old game builds never get in, so their games simply don't count.
+    match /matches/{m} {
+      function friendsWith(o) { return get(/databases/$(database)/documents/friendships/$(uid() < o ? uid() + '_' + o : o + '_' + uid())).data.status == 'accepted'; }
+      function newEntry(e) {
+        return e.keys().hasOnly(['seat', 'r', 'n']) && e.keys().hasAll(['seat', 'r', 'n'])
+            && e.seat is int && e.seat >= 0 && e.seat <= 1
+            && e.r is number && e.r >= 100 && e.r <= 4000
+            && e.n is int && e.n >= 0 && e.n <= 100000;
+      }
+      allow get: if account() && (resource == null || uid() in resource.data.members
+                    || (resource.data.members.size() == 1 && friendsWith(resource.data.members[0])));
+      allow list: if account() && uid() in resource.data.members;
+      allow delete: if false;
+      allow create: if account()
+                    && m.matches('^[a-z0-9-]{1,32}_[A-Z0-9]{2,8}_[0-9]{13}$')
+                    && d().keys().hasOnly(['game', 'code', 'v', 'std', 'members', 'p', 'createdAt', 'updatedAt'])
+                    && d().keys().hasAll(['game', 'code', 'v', 'std', 'members', 'p', 'createdAt', 'updatedAt'])
+                    && d().game == m.split('_')[0] && d().code == m.split('_')[1]
+                    && d().v is string && d().v.size() <= 60 && d().std is bool
+                    && d().members == [uid()]
+                    && d().p.keys().hasOnly([uid()]) && newEntry(d().p[uid()])
+                    && d().createdAt == request.time && d().updatedAt == request.time;
+      allow update: if account() && d().updatedAt == request.time
+                    && (
+                      // the friend joins
+                      (resource.data.members.size() == 1 && !(uid() in resource.data.members)
+                        && touches(['members', 'p', 'updatedAt'])
+                        && d().members == resource.data.members.concat([uid()])
+                        && d().p.diff(resource.data.p).affectedKeys().hasOnly([uid()])
+                        && newEntry(d().p[uid()])
+                        && d().p[uid()].seat != resource.data.p[resource.data.members[0]].seat
+                        && request.time < resource.data.createdAt + duration.value(60, 's')
+                        && friendsWith(resource.data.members[0]))
+                      ||
+                      // a player says how it ended: once, for themselves
+                      (resource.data.members.size() == 2 && uid() in resource.data.members
+                        && touches(['p', 'updatedAt'])
+                        && d().p.diff(resource.data.p).affectedKeys().hasOnly([uid()])
+                        && !('say' in resource.data.p[uid()])
+                        && d().p[uid()].diff(resource.data.p[uid()]).affectedKeys().hasOnly(['say'])
+                        && d().p[uid()].say in ['w', 'l', 'd'])
+                    );
     }
 
     // ---- 5. self-cleaning (TTL policies need billing, so the clients sweep) ----

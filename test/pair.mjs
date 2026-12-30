@@ -64,7 +64,7 @@ export const GAMES = {
       if (!(await p.$("#oCode"))) { await p.click("#bNew"); await p.click("#ngMode button[data-k='online']"); await p.click("[data-go]"); }
       await p.fill("#oName", name); await p.fill("#oCode", code); await p.click("#oJoin");
     },
-    invite: "#oInvite", form: "#oCode", said: "#oMsg",
+    invite: "#oInvite", form: "#oCode", said: "#oMsg", line: "#pmatch",
     seated: (p, name) => has(p, "#seats", name),
     async start(p, other) { await p.click("#oStart"); for (const q of [p, other]) await q.waitForSelector("#pstage:not([hidden]) #pboard svg"); },
     async move(p, c, n) { await p.waitForFunction((k) => /Your turn/.test(document.querySelector("#pstatus").textContent) && document.querySelectorAll("#pboard .disc").length === k, n); await p.waitForTimeout(650); await p.click(`#pboard .hit[data-col='${c}']`); },

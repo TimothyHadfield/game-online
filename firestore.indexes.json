@@ -1,5 +1,7 @@
 {
-  "indexes": [],
+  "indexes": [
+    { "collectionGroup": "matches", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "members", "arrayConfig": "CONTAINS" }, { "fieldPath": "updatedAt", "order": "ASCENDING" }] }
+  ],
   "fieldOverrides": [
     { "collectionGroup": "rooms",    "fieldPath": "expireAt", "indexes": [{ "order": "ASCENDING", "queryScope": "COLLECTION_GROUP" }] },
     { "collectionGroup": "hands",    "fieldPath": "expireAt", "indexes": [{ "order": "ASCENDING", "queryScope": "COLLECTION_GROUP" }] },
