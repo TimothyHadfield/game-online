@@ -361,5 +361,109 @@ await check("a phone that lost the hosting while it slept: its refused save is n
   assert.deepEqual(errs, []);
 });
 
+// ---- 2026-12-30: a seat change inside a refused save goes with the next save that works
+// rollback: after a refused write the real library puts the server's copy back on the host's screen.
+const serverRoom = (T) => T.sdk.store.get([...T.sdk.store.keys()].find((k) => /\/rooms\/[^/]+$/.test(k)));
+const roomPath = (T) => [...T.sdk.store.keys()].find((k) => /\/rooms\/[^/]+$/.test(k));
+const seatOf = (T, i = 1) => { const s = serverRoom(T).seats[i]; return s.kind + "/" + s.name; };
+// It's Gus's turn and his phone is gone; the host's saves are refused from before his seat goes to a computer
+async function awayInOutage({ seats, rollback, kinds } = {}) {
+  const T = await table({ seats: seats || ["human", "empty"] }), { H, G, act, clock, drive, sdk } = T;
+  sdk.rollback = !!rollback;
+  await act(H, { add: 1 }); await act(H, { end: true });
+  await clock.run(() => G.snap.myTurn, 10000);
+  await clock.run(() => false, 3000);
+  await drive(G.o._detach());
+  T.tries = refuseHost(T, "permission-denied", kinds);
+  await clock.run(() => T.tries() > 0, 400000);
+  await clock.run(() => false, 12000);
+  assert.ok(T.tries() >= 2, "no outage"); assert.equal(seatOf(T), "human/Gus");
+  return T;
+}
+for (const rollback of [false, true]) {
+  await check("a computer takes an away player's seat during an outage: saved as soon as saves work again" + (rollback ? " (server copy put back meanwhile)" : ""), async () => {
+    const T = await awayInOutage({ rollback }), { H, clock, sdk } = T;
+    const n = T.tries(); await clock.run(() => T.tries() > n, 10000);   // just after a retry: the longest wait for the next one
+    sdk.refuse = null; const t0 = clock.now;
+    await clock.run(() => seatOf(T) === "computer/Gus (computer)", 400000);
+    const took = Math.round((clock.now - t0) / 1000), first = seatOf(T);
+    await clock.run(() => H.snap.myTurn, 20000);
+    const end = [seatOf(T), H.snap.myTurn, H.snap.problem, H.errors.length];
+    await T.done();
+    console.log("        the seat reached the server " + took + " s after saves worked again");
+    assert.equal(first, "computer/Gus (computer)"); assert.ok(took <= 6, took + " s");
+    assert.deepEqual(end, ["computer/Gus (computer)", true, null, 1]);
+  });
+}
+await check("a player who leaves for good during an outage is out of the room once saves work", async () => {
+  for (const rollback of [false, true]) {
+    const T = await table({ seats: ["human", "empty"] }), { H, G, act, clock, drive, sdk } = T;
+    sdk.rollback = rollback;
+    await act(H, { add: 1 });
+    const uid = G.o.uid, tries = refuseHost(T, "permission-denied");
+    await drive(G.o.leave());
+    await clock.run(() => tries() > 1, 60000);
+    sdk.refuse = null; await clock.run(() => false, 7000);
+    const r = serverRoom(T), got = [seatOf(T), r.seatUids[1], r.uids.includes(uid)];
+    await T.done();
+    assert.deepEqual(got, ["computer/Gus (computer)", "", false]);
+  }
+});
+await check("the player comes back during the outage: the seat stays theirs, and no computer shows up in it", async () => {
+  for (const rollback of [false, true]) {
+    const T = await awayInOutage({ rollback }), { H, G, clock, drive, sdk } = T;
+    const back = await drive(G.o.joinRoom(T.code, "Gus"));
+    assert.equal(back.ok, true);
+    await clock.run(() => false, 30000);                    // longer than "just came back"
+    sdk.refuse = null;
+    const seen = new Set(), stop = G.o.on("change", (s) => { if (s.seats) seen.add(s.seats[1].kind); });
+    await clock.run(() => !H.snap.problem, 10000); await clock.run(() => false, 5000);
+    const got = [seatOf(T), H.snap.seats[1].kind, serverRoom(T).seatUids[1] === G.o.uid];
+    if (H.snap.myTurn) { await T.act(H, { add: 1 }); await T.act(H, { end: true }); }   // the computer had played his turn
+    await clock.run(() => G.snap.myTurn, 20000);
+    const turn = G.snap.myTurn; stop(); await T.done();
+    assert.deepEqual([got, [...seen], turn], [["human/Gus", "human", true], ["human"], true]);
+  }
+});
+await check("another device hosts after the outage began: the old host's kept seat change is dropped for good", async () => {
+  for (const rollback of [false, true]) {
+    const T = await awayInOutage({ rollback }), { H, G, clock, sdk } = T;
+    const p = roomPath(T), put = (hostUid) => { sdk.store.set(p, Object.assign({}, sdk.store.get(p), { hostUid })); sdk.notify([p]); };
+    put(G.o.uid); await clock.run(() => false, 1000);
+    const lost = H.snap.isHost, t = H.snap.seats[1].kind;
+    sdk.refuse = null; await clock.run(() => false, 12000);
+    const kept1 = seatOf(T);
+    put(H.o.uid);                                           // and later the hosting comes back
+    await clock.run(() => false, 15000);
+    const got = [lost, t, kept1, H.snap.isHost, seatOf(T)];
+    await T.done();
+    assert.deepEqual(got, [false, "human", "human/Gus", true, "human/Gus"]);
+  }
+});
+await check("the host's own later seat change gets through first: the kept one doesn't undo it", async () => {
+  for (const rollback of [false, true]) {
+    const T = await awayInOutage({ seats: ["human", "empty", "computer", "computer"], rollback, kinds: ["host"] }), { H, clock, drive, sdk } = T;
+    const r = await drive(H.o.setSeat(2, "open"));          // one write to the room only: this one works
+    assert.equal(r.ok, true);
+    const mid = [seatOf(T), serverRoom(T).seats[2].open];
+    await clock.run(() => false, 7000);
+    sdk.refuse = null; await clock.run(() => !H.snap.problem, 10000); await clock.run(() => false, 3000);
+    const end = [seatOf(T), serverRoom(T).seats[2].open];
+    await T.done();
+    assert.deepEqual([mid, end], [["computer/Gus (computer)", true], ["computer/Gus (computer)", true]]);
+  }
+});
+await check("the room is closed during the outage: the next room on the same code starts clean", () => always42(async () => {
+  const T = await awayInOutage({ rollback: true }), { H, G, clock, drive, sdk } = T;
+  sdk.refuse = null;
+  await drive(H.o.close());
+  await drive(H.o.createRoom({ name: "Hana", seats: ["human", "empty"] }));
+  await drive(G.o.joinRoom("42", "Gus")); await clock.run(() => H.snap.seats[1].kind === "human", 10000);
+  await drive(H.o.start()); await clock.run(() => false, 12000);
+  const got = [seatOf(T), H.snap.seats[1].kind, H.snap.status];
+  await T.done();
+  assert.deepEqual(got, ["human/Gus", "human", "playing"]);
+}));
+
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);

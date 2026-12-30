@@ -576,6 +576,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       if (!snap.exists()) { room = null; mine = null; store.del(RESUME_KEY); stopTimers(); stopHost(); ev.emit("change", { mode: "online", status: "closed", code }); return; }
       const wasMember = room && room.uids.includes(me);
       room = snap.data();
+      if (actingHost && room.hostUid === me) room = Object.assign({}, room, kept);   // seats the server hasn't got yet
       const member = room.uids.includes(me);
       if (member) {
         store.set(RESUME_KEY, { code: c });
@@ -867,7 +868,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   async function becomeHost() {
     actingHost = true;
     lastHand = {};
-    frames = []; seenV = {}; hv = {}; ver = room.v || 0; flushedToAct = (room.toAct || []).slice(); hostView = null;
+    dropKept(); frames = []; seenV = {}; hv = {}; ver = room.v || 0; flushedToAct = (room.toAct || []).slice(); hostView = null;
     progress = null;
     listenPresence();
     for (const k of Object.keys(waitSince)) delete waitSince[k];
@@ -895,7 +896,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     for (const u of hostSubs) { try { u(); } catch (e) {} }
     hostSubs = []; actingHost = false; hostState = null; joinsSnap = null; hostView = null;
     clearTimeout(botTimer); botTimer = null;
-    clearTimeout(holdTimer); holdTimer = null; frames = []; saveFails = 0; saveSaid = false;
+    clearTimeout(holdTimer); holdTimer = null; frames = []; saveFails = 0; saveSaid = false; dropKept();
     if (was && room) { roomSeen = true; shownV = room.v || 0; listenPresence(); }
     handled.clear();          // a later spell as host re-reads any notes still waiting
     if (requests.length) { requests = []; renderPrompt(); }
@@ -974,9 +975,37 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       room = Object.assign({}, room, upd);
       await flush(upd);
     } else {
-      await F.updateDoc(P.room(code), Object.assign({ updatedAt: F.serverTimestamp(), expireAt: expireAt() }, upd));
+      await writeSeats(upd);
       room = Object.assign({}, room, upd);
     }
+  }
+  /** Write the seats by themselves. They include whatever was kept (below), so once saved nothing older may follow. */
+  async function writeSeats(upd) {
+    const was = kept, mine = kept.seats ? (kept = Object.assign({}, kept, upd)) : kept;
+    try { await F.updateDoc(P.room(code), Object.assign({ updatedAt: F.serverTimestamp(), expireAt: expireAt() }, upd)); }
+    catch (e) { if (kept === mine) kept = was; throw e; }
+    if (kept === mine) dropKept();
+  }
+
+  // 2026-12-30: seat changes the server hasn't got yet. A refused flush() used to lose them: the retry sent the table
+  // without them and the old seats came back. They now go with every flush until one gets through (newer ones win), and
+  // are dropped as soon as this page stops hosting the room. A flush that is under way when a newer change comes
+  // doesn't clear that one: `kept` is a new object for each change.
+  let kept = {};           // {seats, seatUids, uids}, or empty
+  const lent = {};         // seat -> uid: given to a computer because its player was away, not saved yet
+  function dropKept() { kept = {}; for (const i of Object.keys(lent)) delete lent[i]; }
+  /** Their player came back before that was ever saved: nobody else saw a computer there, so the seat stays theirs. */
+  function takeBackLent() {
+    let seats = null;
+    for (const i of Object.keys(lent)) {
+      const s = room.seats[i];
+      if (!isAuto(s) || s.uid !== lent[i]) { delete lent[i]; continue; }
+      if (!isOnline(s.uid)) continue;
+      seats = seats || clone(room.seats);
+      seats[i] = { kind: "human", name: ownName(s), uid: s.uid };
+      delete lent[i]; delete waitSince[i];
+    }
+    if (seats) kept = Object.assign({}, kept, { seats, seatUids: seats.map((s) => s.uid) });
   }
 
   // ------------------------------------------------------------ seat requests (host)
@@ -1148,6 +1177,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   async function flush(extra = {}) {
     if (!actingHost || !hostState || !room) return;
     clearTimeout(holdTimer); holdTimer = null;
+    if (Object.keys(extra).length) kept = Object.assign({}, kept, extra);
+    takeBackLent();
+    const sending = kept;
+    room = Object.assign({}, room, sending);
     if (ver <= (room.v || 0)) ver = (room.v || 0) + 1;
     const v = ver;
     const over = !!game.isOver(hostState);
@@ -1165,7 +1198,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     });
     b.set(P.hostDoc(), { s: JSON.stringify(hostState), v, expireAt: expireAt() });
     const sent = frames.filter((f) => f.v < v);
-    const upd = Object.assign({}, extra, {
+    const upd = Object.assign({}, sending, {
       pubJson: JSON.stringify(game.publicView(hostState) ?? null), toAct, v, hv: Object.assign({}, hv), frames: sent,
       status: over ? "finished" : "playing", updatedAt: F.serverTimestamp(), expireAt: expireAt(),
     });
@@ -1173,7 +1206,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     room = Object.assign({}, room, upd);
     const unsent = frames;
     frames = []; flushedToAct = toAct.slice(); lastFlushAt = Date.now();
-    try { await b.commit(); saveFails = 0; saveSaid = false; if (syncErr) { syncErr = null; changed(); } return true; }
+    try { await b.commit(); if (kept === sending) dropKept(); saveFails = 0; saveSaid = false; if (syncErr) { syncErr = null; changed(); } return true; }
     catch (e) { lastHand = {}; frames = unsent.concat(frames); saveFailed(e); return false; }
   }
   /**
@@ -1218,7 +1251,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     }
     if (!late.length) return;
     const seats = clone(room.seats);
-    for (const i of late) { seats[i] = { kind: "computer", name: seats[i].name + " (computer)", uid: seats[i].uid, was: seats[i].name }; delete waitSince[i]; }
+    for (const i of late) { seats[i] = { kind: "computer", name: seats[i].name + " (computer)", uid: seats[i].uid, was: seats[i].name }; lent[i] = seats[i].uid; delete waitSince[i]; }
     idleBusy = true;
     saveSeats(seats, room.uids).catch((e) => fail(e)).finally(() => { idleBusy = false; scheduleBots(); });
   }
@@ -1274,7 +1307,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
         seats[i] = { kind, name: name || (seats[i].name ? seats[i].name + " (computer)" : "Computer " + (i + 1)), uid: owner };
         if (owner) seats[i].was = was;
       }
-      await F.updateDoc(P.room(code), { seats, seatUids: seats.map((s) => s.uid), uids, updatedAt: F.serverTimestamp(), expireAt: expireAt() });
+      await writeSeats({ seats, seatUids: seats.map((s) => s.uid), uids });
       return { ok: true };
     } catch (e) { return fail(e); }
   }
@@ -1299,7 +1332,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
         // the game never reached the server: back to the lobby, and say why
         const why = syncErr;
         clearTimeout(retryTimer); retryTimer = null; syncErr = null; saveFails = 0; saveSaid = false;
-        room = before; hostState = null; frames = []; hostView = null;
+        dropKept(); room = before; hostState = null; frames = []; hostView = null;
         changed();
         return { ok: false, message: "The game didn't start: " + why };
       }

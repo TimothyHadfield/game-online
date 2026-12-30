@@ -200,6 +200,16 @@ Keep games under it:
 
 ## Changelog
 
+- **2026-12-30 (late) — a seat change inside a refused save is no longer lost. Stamp 795f3311. Re-copy `online.js`.**
+  When a save with a seat change was refused (a computer for an away player, a player leaving), the retry went without
+  it and the old seats came back. The change now goes with every save until one gets through (at most 5 s after saves
+  work again); newer changes win. A player who comes back before it was ever saved keeps the seat. It is dropped when
+  this page stops hosting (another device hosts, the room closes, a new room). No API change.
+  v2.test.mjs: 7 new checks, 4 failed on 7fa634ee.
+  **What "refused" means:** the Firebase library (12.16.0, read in its source) hands us only lasting refusals, such as
+  "permission denied". A used-up daily limit counts as temporary there: the library keeps the write and retries by itself,
+  so neither the message below nor `snap.problem` comes from a write in that case.
+
 - **2026-12-30 (night) — a host whose saves are refused is told. Stamp 7fa634ee. Re-copy `online.js`.**
   When the host's saves fail (for example the free daily limit is used up), "error" is emitted once per outage with the
   same plain message as `snap.problem`, and again only after a save got through and a new one failed. `snap.problem` and
