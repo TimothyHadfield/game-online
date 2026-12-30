@@ -75,6 +75,9 @@ export const HOLD_MS = 20000;           // watchers see a batched turn at most t
 const FRAME_BYTES = 600000;             // keep a batch well under Firestore's 1 MiB doc limit
 const ANSWER_MS = 8000;                 // a move the host hasn't answered in this long = the host may be gone
 const TICK_MS = 5000;
+// A host's save with no answer for this long = say so (looked at every TICK_MS, so after 15-20 s). A save is a few KB
+// (at most about 600 KB, 12 s at a slow 50 KB/s) and the library itself calls a connection dead after 10 s.
+const NO_ANSWER_MS = 15000;
 const NO_NET_MSG = "Online play couldn't load. Check your internet and try again.";
 const TTL_MS = 2 * 24 * 3600 * 1000;    // rules allow at most 3 days ahead
 const MAX_SEATS = 12;
@@ -657,7 +660,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       if (Date.now() - lastTick > TICK_MS * 4) cameBack();
       lastTick = Date.now();
       checkHost();
-      if (actingHost) idleCheck();
+      if (actingHost) { idleCheck(); checkAnswers(); }
       // Redraw only when someone's online dot (or the host-away flag) flipped.
       const s = snapshot();
       const sig = JSON.stringify([s.seats && s.seats.map((x) => x.online), s.hostAway]);
@@ -793,6 +796,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   /** This page is back (visible again, reloaded, or woke up): if a computer took our seat, take it back. */
   function cameBack() {
     backAt = Date.now();
+    freshChance();
     if (room && myAuto()) reclaim();
   }
 
@@ -897,6 +901,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     hostSubs = []; actingHost = false; hostState = null; joinsSnap = null; hostView = null;
     clearTimeout(botTimer); botTimer = null;
     clearTimeout(holdTimer); holdTimer = null; frames = []; saveFails = 0; saveSaid = false; dropKept();
+    unanswered = new Set(); if (noAnswer) { noAnswer = false; syncErr = null; }
     if (was && room) { roomSeen = true; shownV = room.v || 0; listenPresence(); }
     handled.clear();          // a later spell as host re-reads any notes still waiting
     if (requests.length) { requests = []; renderPrompt(); }
@@ -982,7 +987,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   /** Write the seats by themselves. They include whatever was kept (below), so once saved nothing older may follow. */
   async function writeSeats(upd) {
     const was = kept, mine = kept.seats ? (kept = Object.assign({}, kept, upd)) : kept;
-    try { await F.updateDoc(P.room(code), Object.assign({ updatedAt: F.serverTimestamp(), expireAt: expireAt() }, upd)); }
+    try { await saving(F.updateDoc(P.room(code), Object.assign({ updatedAt: F.serverTimestamp(), expireAt: expireAt() }, upd))); }
     catch (e) { if (kept === mine) kept = was; throw e; }
     if (kept === mine) dropKept();
   }
@@ -1168,7 +1173,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     lastHand[uid] = json;
     hv[uid] = ver;
     try {
-      await F.setDoc(P.hand(uid), { json, v: ver, pub: JSON.stringify(game.publicView(hostState) ?? null), toAct: over ? [] : game.toAct(hostState), expireAt: expireAt() });
+      await saving(F.setDoc(P.hand(uid), { json, v: ver, pub: JSON.stringify(game.publicView(hostState) ?? null), toAct: over ? [] : game.toAct(hostState), expireAt: expireAt() }));
     } catch (e) { delete lastHand[uid]; saveFailed(e); }
   }
   let hv = {};             // host: uid -> version of the hand doc last written
@@ -1206,7 +1211,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     room = Object.assign({}, room, upd);
     const unsent = frames;
     frames = []; flushedToAct = toAct.slice(); lastFlushAt = Date.now();
-    try { await b.commit(); if (kept === sending) dropKept(); saveFails = 0; saveSaid = false; if (syncErr) { syncErr = null; changed(); } return true; }
+    try { await saving(b.commit()); if (kept === sending) dropKept(); saveFails = 0; saveSaid = false; if (syncErr) { syncErr = null; changed(); } return true; }
     catch (e) { lastHand = {}; frames = unsent.concat(frames); saveFailed(e); return false; }
   }
   /**
@@ -1222,6 +1227,32 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (saveSaid || (denied(e) && saveFails < 2)) return;
     saveSaid = true;
     ev.emit("error", syncErr);
+  }
+  /**
+   * 2026-12-30: a host write can also get NO answer: with the daily limit used up, or a dead connection, the library
+   * keeps the write and sends it again by itself (test/quota-pending.mjs), so nothing ever fails here. After
+   * NO_ANSWER_MS that is said like a refused save, once per outage, until a write gets through. We don't know the
+   * reason, so none is given, and we never send the write again ourselves.
+   */
+  let unanswered = new Set(), noAnswer = false;   // host writes on their way; noAnswer: the message is up because of them
+  async function saving(p) {
+    const mine = unanswered, w = { at: Date.now() };   // stopHost() starts a new set: old writes then change nothing
+    mine.add(w);
+    try { await p; }
+    catch (e) { mine.delete(w); if (mine === unanswered && noAnswer) { noAnswer = false; if (!saveFails) syncErr = null; } throw e; }
+    mine.delete(w);
+    if (mine !== unanswered) return;
+    freshChance();                                     // the queue moves: the next ones get their own time
+    if (noAnswer) { noAnswer = false; if (!saveFails) { saveSaid = false; syncErr = null; changed(); } }
+  }
+  function freshChance() { for (const w of unanswered) w.at = Date.now(); }
+  function checkAnswers() {
+    if (!unanswered.size || noAnswer) return;
+    if (closing || leaveP || (globalThis.document && document.visibilityState === "hidden")) { freshChance(); return; }
+    if (Date.now() - Math.min(...[...unanswered].map((w) => w.at)) < NO_ANSWER_MS) return;
+    noAnswer = true;
+    if (!syncErr) problem({ code: "unavailable" });
+    if (!saveSaid) { saveSaid = true; ev.emit("error", syncErr); }
   }
   /** A host write failed: try the whole table again in 5 s until it gets through (the banner stays up). */
   function retryFlush() {
@@ -1313,7 +1344,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   }
 
   async function setOptions(options) {
-    try { needHost(); await F.updateDoc(P.room(code), { options: clone(options), updatedAt: F.serverTimestamp(), expireAt: expireAt() }); return { ok: true }; }
+    try { needHost(); await saving(F.updateDoc(P.room(code), { options: clone(options), updatedAt: F.serverTimestamp(), expireAt: expireAt() })); return { ok: true }; }
     catch (e) { return fail(e); }
   }
 

@@ -33,6 +33,10 @@ export function makeClock() {
       Date.now = () => now;
     },
     uninstall() { Object.assign(globalThis, { setTimeout: real.setTimeout, clearTimeout: real.clearTimeout, setInterval: real.setInterval, clearInterval: real.clearInterval }); Date.now = real.now; },
+    /** Exactly ms from now (run() goes on to the next timer, up to 5 s later). */
+    async wait(ms) { let d = false; add(() => { d = true; }, ms, 0); await api.run(() => d, ms + 1); },
+    /** The device sleeps: time passes and no timer runs until it wakes. */
+    sleep(ms) { now += ms; for (const t of timers.values()) if (t.at < now) t.at = now; },
     async settle() { for (let i = 0; i < 4; i++) await new Promise((r) => real.setImmediate(r)); },
     /** Run timers until `until()` is true or virtual `maxMs` has passed. */
     async run(until, maxMs) {
@@ -118,10 +122,13 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
   const ruleReadsFor = (ops) => (ops.some((o) => ["hands", "host", "actions", "presence"].includes(o.kind) && o.type !== "delete") ? 1 : 0)
     + (ops.some((o) => o.kind === "room" && o.type === "update" && store.get(o.path) && store.get(o.path).hostUid !== o.uid) ? 1 : 0);
 
+  const held = [];
   async function commit(db, ops) {
     const uid = uidOf(db);
     await sleep(LAT);
     for (const o of ops) { o.uid = uid; o.kind = kindOf(o.path); }
+    // no answer (daily limit used up, dead connection): the write waits in the library until sdk.answer(), then goes in order
+    if (sdk.hang && sdk.hang(uid, ops)) { await new Promise((r) => held.push(r)); await sleep(LAT); }
     const no = sdk.refuse && sdk.refuse(uid, ops);   // a test's own outage: an error code, e.g. "resource-exhausted"
     if (no) {
       // the real library then puts the server's copy back on the writer's screen
@@ -234,6 +241,7 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
     async signInAnonymously(au) { au.currentUser = { uid: "u" + (++uidSeq) }; return { user: au.currentUser }; },
   };
   const sdk = { app, auth, firestore, bill, tag, store, rulesCheckUpdatedAt: false, refuse: null, rollback: false, notify,
+    hang: null, answer() { sdk.hang = null; for (const r of held.splice(0)) r(); },
     totals() { const t = { writes: 0, deletes: 0, reads: 0 }; for (const b of Object.values(bill)) for (const k in t) t[k] += b[k]; return t; } };
   return sdk;
 }

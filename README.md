@@ -200,15 +200,24 @@ Keep games under it:
 
 ## Changelog
 
+- **2026-12-30 (last) — a host whose save gets no answer is told. Stamp b68202f2. Re-copy `online.js`.**
+  With the daily limit used up, or a connection that died unnoticed, a save is never refused: the Firebase library keeps
+  it and sends it again itself. After 15 s without an answer (looked at every 5 s, so 15–20 s) `snap.problem` is set and
+  "error" is emitted once per outage; both clear and re-arm when a save gets through. Nothing extra is written. 15 s: a
+  save is a few KB (at most about 600 KB, 12 s at a slow 50 KB/s), and the library itself calls a connection dead after
+  10 s. Nothing is said for a hidden tab; on waking, the save first gets a fresh 15 s. Dropped on leaving, closing the
+  room or another host. The reason isn't known, so the message is the existing "Connection problem — check your
+  internet." No API change. Not covered: `createRoom`. v2.test.mjs: 6 new checks, 4 failed on 795f3311 (the other two
+  guard against false alarms); `test/quota-pending.mjs` shows the real library doing this.
+
 - **2026-12-30 (late) — a seat change inside a refused save is no longer lost. Stamp 795f3311. Re-copy `online.js`.**
   When a save with a seat change was refused (a computer for an away player, a player leaving), the retry went without
   it and the old seats came back. The change now goes with every save until one gets through (at most 5 s after saves
   work again); newer changes win. A player who comes back before it was ever saved keeps the seat. It is dropped when
   this page stops hosting (another device hosts, the room closes, a new room). No API change.
   v2.test.mjs: 7 new checks, 4 failed on 7fa634ee.
-  **What "refused" means:** the Firebase library (12.16.0, read in its source) hands us only lasting refusals, such as
-  "permission denied". A used-up daily limit counts as temporary there: the library keeps the write and retries by itself,
-  so neither the message below nor `snap.problem` comes from a write in that case.
+  **What "refused" means:** the Firebase library (12.16.0) hands us only lasting refusals, such as "permission denied".
+  A used-up daily limit counts as temporary there, so it never reaches the message below: see the entry above.
 
 - **2026-12-30 (night) — a host whose saves are refused is told. Stamp 7fa634ee. Re-copy `online.js`.**
   When the host's saves fail (for example the free daily limit is used up), "error" is emitted once per outage with the
@@ -318,6 +327,7 @@ Keep games under it:
 | `firestore.rules`, `firestore.indexes.json` (sweep indexes), `firebase.json` | deployed to `th-board-games` (anonymous auth on) |
 | `test/real-smoke.mjs` | 2 clients play a full game on the REAL project (node) |
 | `test/v2.test.mjs`, `test/fakefs.mjs` | cost/batching checks on a billing fake with a virtual clock (no emulator) |
+| `test/quota-pending.mjs` | the real library against a small local server that refuses saves: "permission denied" rejects, a used-up limit stays pending (`DEPS=<folder with node_modules>` from a worktree) |
 | `test/cost.mjs`, `test/emu-cost.mjs` | per-game write/read counts for every game (`node cost.mjs`), and the fake-vs-emulator cross-check |
 | `demo/` | High Card: hidden hands, simultaneous picks, computers, two-browser proof |
 | `test/rules.test.js` | emulator tests of the rules |

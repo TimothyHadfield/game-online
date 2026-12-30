@@ -32,7 +32,7 @@ let pass = 0;
 const ok = (l) => { pass++; console.log("  PASS  " + l); };
 const fails = [];
 async function check(label, fn) {
-  try { await fn(); ok(label); } catch (e) { fails.push(label); console.log("  FAIL  " + label + "\n          -> " + e.message.split("\n")[0]); }
+  try { await fn(); ok(label); } catch (e) { fails.push(label); console.log("  FAIL  " + label + "\n          -> " + e.message.split("\n").slice(0, process.env.FULL ? 40 : 1).join("\n")); }
 }
 
 // host / guest: another copy of online.js for that player (friends' phones update at different times)
@@ -464,6 +464,114 @@ await check("the room is closed during the outage: the next room on the same cod
   await T.done();
   assert.deepEqual(got, ["human/Gus", "human", "playing"]);
 }));
+
+// ---- 2026-12-30: a save that gets NO answer (the real library keeps a write to itself when the daily limit is used up
+// or the connection is dead: see quota-pending.mjs). Nothing is refused here: commit() just stays pending.
+const NOANSWER = /^Connection problem . check your internet\.$/;
+const SAVES = ["room", "hands", "host"];
+// Everybody's writes wait (as with a used-up limit; with only the host cut off, the friend would take over), or just
+// the host's of some kinds. Returns the host's own saves.
+const hangHost = (T, kinds = null) => {
+  const uid = T.H.o.uid, sent = [];
+  T.sdk.hang = (u, ops) => { if (u !== uid) return !kinds; if (kinds && !ops.some((o) => kinds.includes(o.kind))) return false; if (ops.some((o) => SAVES.includes(o.kind))) sent.push(ops.map((o) => o.kind).join()); return true; };
+  return sent;
+};
+// the host ends the turn while nothing is answered (the move itself is not awaited: it waits for the save)
+const stuck = async (T) => { const { H, act, clock } = T; await clock.run(() => H.snap.myTurn, 60000); await act(H, { add: 1 }); const sent = hangHost(T); H.o.act({ end: true }); await clock.wait(100); return sent; };
+await check("a save without an answer: said once, after 15 to 20 s, never sent again by us; cleared when it gets through; the next time is said again", async () => {
+  const T = await table({ seats: ["human", "empty"] }), { H, G, act, clock, sdk } = T, out = [];
+  for (let k = 0; k < 2; k++) {
+    await clock.run(() => H.snap.myTurn, 60000); await clock.wait(25000);   // the friend's last moves are saved first
+    const e0 = H.errors.length, t0 = clock.now, sent = await stuck(T);
+    await clock.wait(13000); const early = [H.errors.length - e0, H.snap.problem];
+    await clock.run(() => H.errors.length > e0, 60000); const at = clock.now - t0;
+    await clock.wait(60000);   // under 2 min: then a computer takes the "away" friend's seat, which is a new save
+    const during = [H.errors.slice(e0), H.snap.problem, sent.length];
+    const w0 = T.roomWrites(); sdk.answer();
+    await clock.run(() => !H.snap.problem, 5000); await clock.run(() => G.snap.myTurn, 5000);
+    out.push({ early, at, during, after: H.snap.problem, turn: G.snap.myTurn, writes: T.roomWrites() - w0, total: H.errors.length - e0 });
+    await clock.wait(8000); await act(G, { add: 1 }); await act(G, { end: true });
+  }
+  const g = G.errors.slice(); await T.done();
+  for (const o of out) {
+    assert.deepEqual(o.early, [0, null]); assert.ok(o.at >= 15000 && o.at <= 21000, "said after " + o.at + " ms");
+    assert.equal(o.during[0].length, 1); assert.match(o.during[0][0], NOANSWER); assert.match(String(o.during[1]), NOANSWER);
+    assert.equal(o.during[2], 1, "sent " + o.during[2] + " times: " + "the library has it already");
+    assert.deepEqual([o.after, o.turn, o.writes, o.total], [null, true, 1, 1]);
+  }
+  assert.deepEqual(g, []);
+});
+await check("a slow connection (each save answered after 12 s) is not a problem", async () => {
+  const T = await table({ seats: ["human", "empty"] }), { H, G, clock, sdk } = T, said = [];
+  const stop = H.o.on("change", (s) => { if (s.problem) said.push(s.problem); });
+  for (let k = 0; k < 3; k++) {
+    await stuck(T); await clock.wait(12000); sdk.answer();
+    await clock.run(() => G.snap.myTurn, 20000); await T.act(G, { add: 1 }); await T.act(G, { end: true });
+  }
+  stop(); const e = H.errors.slice(); await T.done();
+  assert.deepEqual([said, e], [[], []]);
+});
+await check("the answer to a friend's move and a seat change also count; an unanswered save that is refused after all is one outage", async () => {
+  const T = await table({ seats: ["human", "empty", "computer"] }), { H, G, act, clock, sdk } = T;
+  await act(H, { add: 1 }); await act(H, { end: true }); await clock.run(() => G.snap.myTurn, 10000);
+  hangHost(T, ["hands"]); await act(G, { add: 2 }); await clock.wait(22000);
+  const one = [H.errors.length, NOANSWER.test(H.snap.problem)]; sdk.answer(); await clock.wait(1000); one.push(H.snap.problem);
+  hangHost(T, ["room"]); H.o.setSeat(2, "open"); await clock.wait(22000);
+  const two = [H.errors.length, NOANSWER.test(H.snap.problem)]; sdk.answer(); await clock.wait(1000); two.push(H.snap.problem);
+  hangHost(T, ["host"]); G.o.act({ end: true }); await clock.wait(45000);   // this save may first be held 20 s
+  const three = [H.errors.length, NOANSWER.test(H.snap.problem)];
+  const tries = refuseHost(T, "permission-denied"); sdk.answer(); await clock.wait(12000);
+  three.push(H.errors.length, /server said no/.test(H.snap.problem), tries() >= 2);   // refused: now our own retries do run
+  sdk.refuse = null; await clock.wait(6000); three.push(H.snap.problem);
+  await T.done();
+  assert.deepEqual([one, two, three], [[1, true, null], [2, true, null], [3, true, 3, true, true, null]]);
+});
+await check("a hidden tab or a phone that slept: nothing said on waking, the save gets a fresh chance first", async () => {
+  const doc = globalThis.document, fns = {};
+  try {
+    for (const how of ["hidden", "slept"]) {
+      const T = await table({ seats: ["human", "empty"] }), { H, clock, sdk } = T;
+      if (how === "hidden") {   // table() ran without a page: this one appears before the save
+        globalThis.document = { visibilityState: "visible", addEventListener: (k, f) => (fns[k] = f), removeEventListener() {} };
+      }
+      await stuck(T);
+      await clock.wait(5000);
+      if (how === "hidden") { document.visibilityState = "hidden"; await clock.wait(90000); document.visibilityState = "visible"; }
+      else clock.sleep(90000);
+      const wake = H.errors.length;
+      await clock.wait(9000);
+      const soon = [wake, H.errors.length, H.snap.problem];
+      await clock.wait(13000);
+      const later = H.errors.length;
+      sdk.answer(); await clock.wait(1000);
+      if (how === "hidden") globalThis.document = doc;
+      await T.done();
+      assert.deepEqual([how, soon, later], [how, [0, 0, null], 1]);
+    }
+  } finally { globalThis.document = doc; }
+});
+await check("leaving, closing the room or another host: nothing is said later about the old save", async () => {
+  for (const how of ["leave", "close", "host", "vanish"]) {
+    const T = await table({ seats: ["human", "empty"] }), { H, G, clock, sdk } = T;
+    await stuck(T); await clock.wait(5000);
+    const e0 = H.errors.length;
+    if (how === "leave") H.o.leave(); if (how === "close") H.o.close(); if (how === "vanish") H.o._detach();
+    if (how === "host") { const p = roomPath(T); sdk.store.set(p, Object.assign({}, sdk.store.get(p), { hostUid: G.o.uid })); sdk.notify([p]); }
+    await clock.wait(60000);
+    // (a close that hangs can show the older "didn't load" message: not about the save, and there before this change)
+    const got = [H.errors.length - e0, NOANSWER.test((H.snap && H.snap.problem) || "")];
+    sdk.answer(); await clock.wait(3000); await T.done();
+    assert.deepEqual([how, got], [how, [0, false]]);
+  }
+});
+await check("the message is up when another device becomes the host: it goes away", async () => {
+  const T = await table({ seats: ["human", "empty"] }), { H, G, clock, sdk } = T;
+  await stuck(T); await clock.run(() => H.snap.problem, 30000); const up = !!H.snap.problem;
+  const p = roomPath(T); sdk.store.set(p, Object.assign({}, sdk.store.get(p), { hostUid: G.o.uid })); sdk.notify([p]);
+  await clock.wait(2000); const after = [H.snap.isHost, H.snap.problem];
+  sdk.answer(); await clock.wait(1000); await T.done();
+  assert.deepEqual([up, after], [true, [false, null]]);
+});
 
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);
