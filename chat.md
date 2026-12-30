@@ -35,3 +35,8 @@
 - **Built:** online.js v2, rules (frames, hand pub/toAct, takeover updatedAt; deployed), `test/fakefs.mjs` (billing fake + virtual clock), `test/cost.mjs` (26 games), `test/emu-cost.mjs`, `test/v2.test.mjs` (7 checks), 9 rules checks. `close()` now deletes its own presence doc by name (getDocs could miss the latest beat → a leftover doc); new host's table load retries 3×.
 - **Verified:** fail-first: v2.test.mjs fails 3 on the old online.js, rules suite fails 3 on the old rules. Fake vs emulator writes: 51 vs 48–51. `npm test` fully green twice (local 7, v2 7, rules 89, e2e 3+1+3+21) after several emulator Listen-stream flakes (known trap). `node test/real-smoke.mjs` passes on the real project; `two-browsers.mjs` WebKit passes on the local demo against the real project. Per-game numbers in README §5.
 - **Open:** see progress.md NOT verified and Tim's calls.
+
+## 2026-12-30 — match id, invites, matches between friends (builder, friend ratings)
+- **Asked:** friend ratings, records against each other and invites for the online games (plan `_profile/docs/friends-elo-plan.md`, phase 4).
+- **Built:** `matchId`, invite links, `noTakeover()` in online.js; rules block 12 + index for `matches`; browser tests `invite.browsers.mjs`, `match.browsers.mjs`, shared helper `pair.mjs`.
+- **Verified:** full `npm test` exit 0; new checks seen failing on the old rules / old online.js. Deployed.
