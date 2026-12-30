@@ -126,7 +126,7 @@ export const GAMES = {
     },
     async finish(W, L) { // both move a few times, then the loser resigns on their own turn
       for (let n = 0; ; n++) {
-        const p = await Promise.race([W, L].map((q) => q.waitForFunction((k) => { const s = __strat.snap(); return s.myTurn && s.pub.hist.length === k; }, n).then(() => q)));
+        const p = await Promise.race([W, L].map((q) => q.waitForFunction((k) => { const s = typeof __strat !== "undefined" && __strat.snap(); /* the loser of the race keeps asking after a reload */ return !!s && s.myTurn && s.pub.hist.length === k; }, n).then(() => q)));
         await p.waitForTimeout(600);
         if (p === L && n >= 2) { await L.click('.gacts [data-a="resign"]'); await L.click('.confirm-back [data-a="yes"]'); break; }
         const [f, t] = await p.evaluate(() => { const m = __strat.legal()[0]; return [m[0], m[1]]; });

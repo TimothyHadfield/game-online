@@ -40,10 +40,12 @@ try {
   if (!part || part === "record") {
     await room(A, B); await both([A, B]);
     const a0 = await used(A), b0 = await used(B);
+    const phone = A.viewportSize(), laptop = async (name) => { await A.setViewportSize({ width: 1440, height: 900 }); await A.waitForTimeout(1500); await A.screenshot({ path: `${shots}/${game}-${name}-1440.png` }); await A.setViewportSize(phone); await A.waitForTimeout(800); };
+    if (shots) await laptop("rated");
     await G.finish(A, B);
-    const la = await line(A, "You 1–0 Ben"), lb = await line(B, "You 0–1 Ann");
+    const la =await line(A, "You 1–0 Ben"), lb = await line(B, "You 0–1 Ann");
     ok(/You 1–0 Ben/.test(la), "Ann's end line: " + la.trim()); ok(/You 0–1 Ann/.test(lb), "Ben's end line: " + lb.trim());
-    if (shots) { await A.waitForTimeout(3500); await A.screenshot({ path: `${shots}/${game}-end-393.png` }); }
+    if (shots) { await A.waitForTimeout(3500); await A.screenshot({ path: `${shots}/${game}-end-393.png` }); await laptop("end"); }
     const m = await matches(A, ua);
     ok(m.length === 1 && m[0].p[ua].say === "w" && m[0].p[ub].say === "l", "one match, both results in it: " + m.map((x) => x.id + " " + x.v).join());
     const a1 = await used(A), b1 = await used(B);

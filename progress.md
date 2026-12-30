@@ -60,7 +60,7 @@ Old (pre-v2) heartbeat cost per room-hour (writes / reads): 2 players 300 / 600 
 - Built-in Allow/Deny card only shows when the game has no `seatRequest` listener (plain #1a1e2b / #e8eaf0 / #6ea8fe, bottom of screen, text via textContent).
 
 ## NOT verified
-- **Missed joins in WebKit (12-30):** Battleship on the emulators, several rooms in a row on the same two pages: from about the 3rd-6th room the host sometimes never sees the join ("The host didn't answer. Are they still there?"). The Battleship build before the ratings does it too; Chrome didn't. Cause unknown (suspect: the emulator's stream in WebKit). Not checked on real iPhones.
+- **Missed joins in WebKit (12-30):** Battleship on the emulators, several rooms in a row on the same two pages: from about the 3rd-6th room the host sometimes never sees the join ("The host didn't answer. Are they still there?"). The Battleship build before the ratings does it too; Chrome doesn't. Cause unknown (suspect: the emulator's stream in WebKit). Not checked on real iPhones.
 - A real iPhone (Safari backgrounding → host takeover timing, tap-to-reclaim, sleep detection).
 - Quota use at scale: per-game counts are measured on the billing fake with simulated players (2–10 s think time); real players, real phones and the busy-day mix are assumptions.
 - v2: rollback of up to ~20 s of unsaved moves when the host vanishes; mixed old/new online.js copies in one room (reasoned compatible, not run); watchers see other players' moves up to 20 s late (Tim may dislike).
