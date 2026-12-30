@@ -1,7 +1,7 @@
 # progress — game-online
 
 ## START HERE
-Read this, then README.md (API + Changelog) and CLAUDE.md (commands). Last updated 2026-12-16 (Find players + 2-digit codes, stamp **9e5f984d**, kit f3d1489).
+Read this, then README.md (API + Changelog) and CLAUDE.md (commands). Last updated 2026-12-30 (match id, invites, stamp **c3c49b24**; before: 9e5f984d).
 
 ## Goal right now
 Shared online layer for ~25 game sites: "regular play online with a computer or other online players" (Tim). $0, Firebase Spark only.
@@ -19,6 +19,7 @@ Shared online layer for ~25 game sites: "regular play online with a computer or 
 | Earlier fixes | 10-20: seats belong to a login (uid); stale tap `{ok:false, stale:true}`; empty seats offline; sign-in retry; createRoom one write. |
 | 2026-12-16 Find players | Tim: a "find user" button (few people online) and 2-digit codes. Built: `findPlayers()` drop-in button + live sheet, `watchOpen()`, open-room board `games/{g}/open/{code}` (rule block 9), codes 10–99 unique per game. **Rules + index deployed** after 158/158 emulator checks (12 new failed on old rules); e2e part 13 (6 checks, failed on old online.js); full suite green (local 7, v2 7, e2e 3+1+3+6+21). **In 26 games, live:** Bank, Battleship, Carcassonne, Checkers, Clocktower, Clue, Codenames, Connect_Four, Coup, Cover_Your_Assets, Dominion, Evolution, Exploding_Kittens, Hearts_Spades, King_of_Tokyo, Monopoly, Pandemic, Risk, Seven_Wonders, Splendor, Stratego, Texas_Holdem, Wavelength, Werewolf, Mystery_Face, Same_Word. Each: live online.js has findPlayers, 393 px shot with button + sheet, no console errors. Two-browser on LIVE (one tap from the list joins, then a move): Connect Four, Coup, Same Word (scratch script, not in repo). **Still to do:** Catan, Ticket_to_Ride, Skull_King (another chat was in them), Cribbage and Secret_Hitler (own online files). |
 | 2026-12-18 Friends rules (block 11) | For the Hub's Friends tab (plan `Hub/docs/friends-elo-plan.md`, phase 3a): `codes`, `friendships`, `summaries`; `profiles` may now carry a one-time `code`. `test/friends.rules.test.js` 58 checks (17 failed on the old rules); rules 158 + backup 44 + friends 58 pass; the Hub's two-user page test (`Hub/tests/friends.emu.mjs`) runs from here. `online.test.mjs old` hit the known emulator Listen-stream flake (RESOURCE_EXHAUSTED) on old and new rules alike. |
+| 2026-12-30 Match id + invites | Stamp **c3c49b24**: `snap.matchId` (`<gameId>_<code>_<createdAt ms>`, one id per game although codes 10-99 repeat), `inviteUrl` / `readInvite` / `shareInvite`, `joinRoom(code, name, { made })` refuses an old invite, `noTakeover()` for rated games. In Connect_Four, Checkers, Splendor; other games keep 9e5f984d until they need it. `test/v2.test.mjs` 10 (3 failed on the old file); `test/invite.browsers.mjs <game id> <folder>` plays two games on code 42 in two WebKit browsers on the emulators (old Connect Four recorded only one of them). |
 | Demo | Live on Pages. Two-browser test passes on the LIVE site (WebKit iPhone size + Chromium). |
 
 ## Online-guard numbers (Tim 10-27: busy day must stay under 10% of the free quota for a new feature)
