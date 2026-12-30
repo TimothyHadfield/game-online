@@ -17,8 +17,10 @@ const said = (p) => p.evaluate(() => __said.slice());
 /** The screen's own Leave, and yes to whatever it asks. */
 const leave = async (p) => {
   p.setDefaultTimeout(15000);
-  const again = ".endcard [data-act=new], #info [data-act='again']";   // over: New game, as most hosts do
-  await (await p.isVisible(again).catch(() => false) ? p.click(again) : G.ask(p)).catch((e) => console.log("     " + e.message.split("\n")[0]));
+  // over: New game, as most hosts do (Battleship's result sheet lies over it: "See boards" first)
+  if (await p.isVisible("#sheet [data-act='review']").catch(() => false)) { await p.click("#sheet [data-act='close']"); await p.waitForTimeout(500); }
+  const again = [".endcard [data-act=new]", "#info [data-act='again']"], seen = await Promise.all(again.map((q) => p.isVisible(q).catch(() => false)));
+  await (seen.includes(true) ? p.click(again[seen.indexOf(true)]) : G.ask(p)).catch((e) => console.log("     " + e.message.split("\n")[0]));
   const b = await p.waitForSelector(".pf-ask [data-a='1'], .confirm-back [data-c='yes'], .confirm-back [data-a='yes'], .confirm-back [data-yes], button[data-go]:has-text('Leave')",{ timeout: 4000 }).catch(() => null);
   if (b) await b.click().catch(() => {});
   p.setDefaultTimeout(60000);
@@ -45,9 +47,11 @@ try {
     } else {
       await leave(A);
       const a = await said(A), b = await said(B);
-      ok(!/null|undefined|reading|properties|only the host/i.test(a.concat(b).join()), `${name}: nothing odd is said`, { a, b });
+      const mine = tag.startsWith("old host") ? b : a.concat(b);   // an old host still reads its own old message
+      ok(!/null|undefined|reading|properties|only the host/i.test(mine.join()),`${name}: nothing odd is said`, { a, b });
       ok(!(await A.evaluate((g) => localStorage["online." + g], game)), `${name}: the host is out of the room`);
-      ok(await B.waitForFunction(() => /Ann \(computer\)/.test(document.documentElement.textContent), null, { timeout: 15000 }).then(() => true, () => false), `${name}: a computer has Ann's seat`, await B.evaluate(() => document.body.innerText.slice(0, 200)));
+      ok(await B.waitForFunction(() => { // Checkers writes "Computer" for the name; Stratego shows no names on a phone
+        const s = window.__strat && __strat.snap(); return s ? s.seats.some((q) => q.kind === "computer" && /Ann/.test(q.name)) : /Ann \(computer\)|\bComputer\s*\d+ left/.test(document.body.innerText); }, null, { timeout: 15000 }).then(() => true, () => false), `${name}: a computer has Ann's seat`, await B.evaluate(() => document.body.innerText.slice(0, 200)));
     }
     const eA = (await said(A)).join(" | "); if (eA) console.log("     the host was told: " + eA);
     for (const p of [B, A]) { await p.goto("about:blank").catch(() => {}); await p.context().browser().close(); }
