@@ -78,7 +78,7 @@ await online.setOptions({ ... });                   // host, lobby
 await online.start();                               // host; empty seats become computers
 await online.act(action);                           // your move (checked again by the host's apply)
 await online.reclaim();                             // take your seat back from the computer playing it for you (automatic on return / any tap)
-await online.leave();                               // player: seat becomes a computer. Host: hands over, or closes
+await online.leave();                               // player: seat becomes a computer. Host: hands over (also after the end), or closes when nobody else is here
 await online.close();                               // host: end the room for everyone, delete it now
 const stop = online.watchOpen(({ rooms, error }) => …); // this game's waiting rooms, live: [{ code, name, seats, free, createdAt, at }]
 
@@ -148,7 +148,7 @@ table with the old hand.
 | Hidden info | `hands/{uid}` — only that uid can read it (rules-tested). The host's browser holds the full state (no free server can avoid that; accepted, same as Cribbage). |
 | Presence | Heartbeat while the tab is visible: the host every 15 s **only while the table waits on the host** (lobby, its own turn, a computer's turn), otherwise every 60 s; players every 60 s. A room write counts as a host beat, a sent move as a player's beat. Friends listen only to the host's presence doc (not the whole collection). A player is "offline" after 130 s, the host after 40 s. |
 | Away on your turn | If the table waits on a player who is **offline** for the turn timeout (default **60 s**, room option `turnTimeoutSec`, `0` = never), the host's browser lets a computer play that seat (`seats[i].auto`). The seat stays theirs: when their phone comes back (reload, rejoin, screen on, or any tap) it's handed back. Players who are online are never hurried. |
-| Host leaves | `leave()` hands hosting to another online player. If the host just vanishes, the lowest online seat takes over once the table waits on the host (≥10 s) and the host has shown no sign for 40 s (beat, room write or answer); the rules check both the presence doc and the room's `updatedAt` are over 40 s old. Measured 43 s on the emulator. One missed beat does not trigger it. The new host reloads the full state (3 tries) and carries on; moves batched but not yet saved by the old host are lost (at most ~20 s of play). |
+| Host leaves | `leave()` hands hosting to another online player, in the middle and after the end, so the others keep the result on screen. With nobody else online it deletes the room; a page still showing a finished game keeps it as it was. If the host just vanishes, the lowest online seat takes over once the table waits on the host (≥10 s) and the host has shown no sign for 40 s (beat, room write or answer); the rules check both the presence doc and the room's `updatedAt` are over 40 s old. Measured 43 s on the emulator. One missed beat does not trigger it. The new host reloads the full state (3 tries) and carries on; moves batched but not yet saved by the old host are lost (at most ~20 s of play). |
 | Reload | `resume()` reattaches (anonymous login persists in the browser). |
 | Cleanup | `close()` deletes everything. Abandoned rooms: every doc has `expireAt` (2 days ahead, refreshed on each write; rules refuse more than 3). Firestore TTL needs billing, so instead **the rules let anyone list and delete only expired docs**, and `createRoom` sweeps up to 25 expired docs per collection (at most once per 6 h per browser). |
 
@@ -199,6 +199,16 @@ Keep games under it:
 - The security rules are tested once, here (`cd test && npm test`). Games don't redo it.
 
 ## Changelog
+
+- **2026-12-30 (evening) — the host can leave without spoiling anything. Stamp f6b7aa0c. Re-copy `online.js`.**
+  After the end: the host's Leave or New game deleted the room, which wiped the result off the friend's screen. Now the
+  finished room is handed to a friend who is still there, and a page whose finished room is deleted anyway (a host with an
+  older online.js) keeps the result. In the middle: the leaving host read "Cannot read properties of null (reading
+  'indexOf')", because their own page still listened to the room they had just left and dropped it halfway through
+  `leave()`. Nothing changes for the API; one difference: a host who hands over in the middle no longer gets a `change`
+  with status "left" from their own `leave()` (guests never did): clear the screen after `await online.leave()`. v2.test.mjs: 3 new checks that failed on the
+  old file, and old + new copies mixed both ways. `test/hostleaves.browsers.mjs <game id> <game folder>`: the same in two
+  real browsers (`OLD=<older online.js>` mixes, `ONLY=old` shows the bugs).
 
 - **2026-12-30 (later) — a guest who leaves after the end keeps their name. Stamp a77165e1. Re-copy `online.js`.**
   Before, the host's page gave the seat of anyone who left a finished game to a computer, so the loser read "Ben

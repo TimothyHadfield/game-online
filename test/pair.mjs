@@ -12,15 +12,15 @@ export const EMU = "127.0.0.1:9190:8090";
 const HOST = process.env.EMU_HOST || "localhost"; // the profile's emulator host, see serve()
 const TYPES = { ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".wasm": "application/wasm", ".json": "application/json", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".html": "text/html" };
 
-/** dirs: { "connect-four": folder, "": hub folder }. Returns { url(name), close }. */
-export function serve(dirs, port, { code = "" } = {}) {
+/** dirs: { "connect-four": folder, "": hub folder }. swap: { "connect-four": another online.js }. Returns { url(name), close }. */
+export function serve(dirs, port, { code = "", swap = {} } = {}) {
   const server = http.createServer((q, r) => {
     const p = decodeURIComponent(new URL(q.url, "http://x").pathname).slice(1), top = p.split("/")[0];
     const name = top in dirs && top ? top : "", root = dirs[name];
     let f = root && path.join(root, name ? p.slice(name.length + 1) : p);
     if (f && fs.existsSync(f) && fs.statSync(f).isDirectory()) f = path.join(f, "index.html");
     if (!f || !fs.existsSync(f) || path.basename(f) === "sw.js") { r.writeHead(404); r.end(); return; }
-    let body = fs.readFileSync(f);
+    let body = fs.readFileSync(path.basename(f) === "online.js" && swap[name] || f);
     if (path.basename(f) === "online.js") {
       let t = body.toString("utf8").replace("emulator = null", 'emulator = { host: "127.0.0.1", authPort: 9190, firestorePort: 8090 }');
       if (code) t = t.replace(/function newCode\(.*\{/, (m) => m + ` return "${code}";`);

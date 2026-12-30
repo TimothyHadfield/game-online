@@ -364,7 +364,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       mode: "online", code, status, createdAt: madeAt(), matchId: matchId(),
       seats: room.seats.map((s) => ({ kind: s.kind, name: s.name, online: s.kind === "computer" || (s.kind === "human" && (uid0(s.uid) === me || (knows(s.uid) ? isOnline(s.uid) || (s.uid === room.hostUid && hostHere()) : true))), isHost: s.uid === room.hostUid && !!s.uid, open: !!s.open, auto: isAuto(s) })),
       mySeat: seat, isHost,
-      hostAway: room.hostUid !== me && !hostHere(),
+      hostAway: !gone && room.hostUid !== me && !hostHere(),
       options: room.options || {},
       // parsed fresh each time (a screen may edit what it's given)
       pub: parse(vw.pj), mine: seat >= 0 ? (vw === hostView ? parse(vw.mj) : mine) : null,
@@ -571,6 +571,8 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     lastError = null;
     const unsubRoom = F.onSnapshot(P.room(c), (snap) => {
       relistens = 0;
+      if (leavingCode === c) return;   // our own goodbye: leave() finishes the job
+      if (!snap.exists() && room && room.status === "finished" && !closing && c === code) { roomGone(); return; }
       if (!snap.exists()) { room = null; mine = null; store.del(RESUME_KEY); stopTimers(); stopHost(); ev.emit("change", { mode: "online", status: "closed", code }); return; }
       const wasMember = room && room.uids.includes(me);
       room = snap.data();
@@ -597,6 +599,20 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     subs.push(unsubRoom);
   }
 
+  // The host deleted a room whose game was over (an older online.js, or nobody seemed to be here): the result
+  // stays on this screen as it is, only without anyone else in the room.
+  let gone = false;
+  function roomGone() {
+    gone = true;
+    store.del(RESUME_KEY); stopTimers(); stopPresence(); stopHost(); watchTaps(false);
+    for (const u of subs) { try { u(); } catch (e) {} }
+    subs = []; memberSubs = false;
+    clearTimeout(holdT); holdT = null; clearTimeout(retryTimer); retryTimer = null; syncErr = null;
+    const seats = room.seats.map((s) => (s.uid && s.uid !== me ? Object.assign({}, s, { uid: "" }) : s));
+    room = Object.assign({}, room, { seats, seatUids: seats.map((s) => s.uid), uids: [me], hostUid: "-", hv: {} });
+    changed();
+  }
+
   // A listener can be refused for a moment around a reload (stale login token,
   // a dropped channel). If the server still lists us, quietly listen again.
   let relistens = 0;
@@ -619,7 +635,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (memberSubs) return;
     memberSubs = true;
     subs.push(F.onSnapshot(P.hand(me), (d) => {
-      if (!d.exists()) { mine = null; changed(); return; }
+      if (!d.exists()) { if (room && room.status === "finished") return; mine = null; changed(); return; }   // over: the host is clearing up, my cards stay on the result
       const h = d.data();
       try { mine = JSON.parse(h.json); } catch (e) { mine = null; }
       myHandV = h.v;
@@ -1195,7 +1211,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
 
   function scheduleBots() {
     if (actingHost) idleCheck();
-    if (!actingHost || botTimer || !hostState || !room || room.status !== "playing" || game.isOver(hostState)) return;
+    if (!actingHost || leavingCode || botTimer || !hostState || !room || room.status !== "playing" || game.isOver(hostState)) return;
     const bots = game.toAct(hostState).filter((s) => room.seats[s] && room.seats[s].kind === "computer");
     if (!bots.length) return;
     botTimer = setTimeout(async () => {
@@ -1321,25 +1337,34 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
 
   // ------------------------------------------------------------ leaving
   /** Leave the room. The host hands over to another online player, or closes it. */
-  async function leave() {
-    if (!room || !code) { await detach(); return { ok: true }; }
+  let leaveP = null, leavingCode = null;   // leavingCode: we are handing this room over and no longer listen to it
+  function leave() { return leaveP || (leaveP = goAway().finally(() => { leaveP = null; leavingCode = null; })); }
+  async function goAway() {
+    if (!room || !code || gone) { await detach(); return { ok: true }; }
+    const c = code, pres = P.pres(me);
     try {
       if (actingHost) {
         if (frames.length && room.status === "playing") await flush();   // batched moves first
         const others = room.seats.filter((s) => s.kind === "human" && s.uid && s.uid !== me && isOnline(s.uid));
-        if (!others.length || room.status !== "playing") return await close();
+        // Over: someone may still be reading the result, so the room is handed over too (deleting it would wipe their screen).
+        if (!others.length || !["playing", "finished"].includes(room.status)) return await close();
         const seats = clone(room.seats);
         const i = mySeat();
-        seats[i] = { kind: "computer", name: seats[i].name + " (computer)", uid: "" };
-        await F.updateDoc(P.room(code), {
+        if (i >= 0) seats[i] = room.status === "finished" ? Object.assign({}, seats[i], { uid: "" })
+          : { kind: "computer", name: ownName(seats[i]) + " (computer)", uid: "" };
+        leavingCode = c;
+        clearTimeout(botTimer); botTimer = null;
+        await F.updateDoc(P.room(c), {
           seats, seatUids: seats.map((s) => s.uid), uids: room.uids.filter((u) => u !== me),
           hostUid: others[0].uid, updatedAt: F.serverTimestamp(), expireAt: expireAt(),
         });
+        if (code === c) { stopTimers(); await beatP; }
       } else {
         await F.setDoc(P.join(me), { name: cleanName((room.seats[mySeat()] || {}).name), leave: true, at: F.serverTimestamp(), expireAt: expireAt() });
       }
-      await F.deleteDoc(P.pres(me)).catch(() => {});
+      await F.deleteDoc(pres).catch(() => {});
     } catch (e) { fail(e); }
+    if (code && code !== c) return { ok: true };   // already in another room
     store.del(RESUME_KEY);
     await detach();
     return { ok: true };
@@ -1387,7 +1412,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     room = null; mine = null; code = null; presence = {}; joinPending = false; askingHost = false; myHandV = -1;
     progress = null; shownV = -1; roomSeen = false; pendingActAt = 0; lastHandAt = 0; busySince = 0;
     syncErr = null; clearTimeout(retryTimer); retryTimer = null; clearTimeout(holdT); holdT = null;
-    noTakeover = false;
+    noTakeover = false; gone = false;
     boardSig = ""; boardAt = 0;
   }
 

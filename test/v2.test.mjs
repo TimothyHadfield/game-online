@@ -35,14 +35,17 @@ async function check(label, fn) {
   try { await fn(); ok(label); } catch (e) { fails.push(label); console.log("  FAIL  " + label + "\n          -> " + e.message.split("\n")[0]); }
 }
 
-async function table({ seats = ["human", "empty", "computer", "computer"] } = {}) {
+// host / guest: another copy of online.js for that player (friends' phones update at different times)
+async function table({ seats = ["human", "empty", "computer", "computer"], host = ONLINE, guest = ONLINE } = {}) {
   const clock = makeClock(); clock.install();
   const sdk = makeSdk(clock); sdk.rulesCheckUpdatedAt = true;
-  const { createOnline } = await import(pathToFileURL(ONLINE).href + "?" + Math.random());
+  const load = async (f) => (await import(pathToFileURL(f).href + "?" + Math.random())).createOnline;
+  const copy = { host: await load(host), guest: await load(guest) };
   const mk = (name) => {
+    const createOnline = copy[name];
     const o = createOnline({ game: count, gameId: "count", sdk, appName: name, botDelayMs: 500 });
-    const c = { o, snap: null, seen: [], errors: [] };
-    o.on("change", (s) => { c.snap = s; if (s.pub) c.seen.push(s.pub.total + "@" + (s.toAct || []).join(",")); });
+    const c = { o, snap: null, seen: [], errors: [], said: [] };
+    o.on("change", (s) => { c.snap = s; c.said.push(s.status); if (s.pub) c.seen.push(s.pub.total + "@" + (s.toAct || []).join(",")); });
     o.on("error", (m) => c.errors.push(m));
     return c;
   };
@@ -221,6 +224,64 @@ await check("a guest who leaves after the end keeps their name and stays a perso
     await T.done();
     assert.deepEqual([s.name, s.kind, s.online], over ? ["Gus", "human", false] : ["Gus (computer)", "computer", true]);
   }
+});
+
+// ---- 2026-12-30: the host leaves (after the end: the result stays; in the middle: no error, nothing left behind).
+// OLD_JS=<older online.js> also plays old and new copies together.
+const playOut = async ({ H, G, act, clock }) => {
+  for (let i = 0; i < 200 && !(H.snap.status === "finished" && G.snap.status === "finished"); i++) {
+    for (const c of [H, G]) if (c.snap.myTurn) await act(c, c.snap.pub.adds >= 2 ? { end: true } : { add: 2 });
+    await clock.run(() => false, 1000);
+  }
+  assert.deepEqual([H.snap.status, G.snap.status], ["finished", "finished"]);
+};
+const mixes = [["", {}]];
+if (process.env.OLD_JS) { const o = path.resolve(process.env.OLD_JS); mixes.push([" (old host, new guest)", { host: o }], [" (new host, old guest)", { guest: o }]); }
+for (const [tag, who] of mixes) {
+  await check("the host leaves after the end: the other player's result stays as it was" + tag, async () => {
+    const T = await table({ seats: ["human", "empty"], ...who });
+    const { H, G, drive, clock, sdk } = T;
+    await playOut(T);
+    const was = { pub: G.snap.pub, mine: G.snap.mine, id: G.snap.matchId }, n = G.said.length;
+    assert.ok(was.mine && was.pub.total >= 30);
+    await drive(H.o.leave());
+    await clock.run(() => false, 150000);          // long enough for "the host is away"
+    const s = G.snap, said = [...new Set(G.said.slice(n))], errs = H.errors.concat(G.errors);
+    const bye = await drive(G.o.leave());
+    const left = [...sdk.store.keys()].filter((p) => p.includes("/rooms/"));
+    await T.done();
+    assert.deepEqual([s.status, s.seats && s.seats.map((x) => x.name + "/" + x.kind + "/" + x.online), s.mySeat, s.hostAway], ["finished", ["Hana/human/false", "Gus/human/true"], 1, false]);
+    assert.deepEqual({ pub: s.pub, mine: s.mine, id: s.matchId }, was);
+    assert.deepEqual(said.filter((x) => x !== "finished"), []);
+    assert.deepEqual([errs, bye.ok, G.errors], [[], true, []]);
+    assert.deepEqual(left, [], "documents left behind");
+  });
+  await check("the host leaves in the middle: no error, no 'present' note left, the friend plays on" + tag, async () => {
+    const T = await table({ seats: ["human", "empty"], ...who });
+    const { H, G, act, drive, clock, sdk } = T;
+    await act(H, { add: 1 });
+    const uid = H.o.uid, note = () => [...sdk.store.keys()].some((p) => p.endsWith("/presence/" + uid));
+    assert.ok(note());
+    const n = H.said.length, bye = await drive(H.o.leave());
+    await clock.run(() => G.snap.isHost, 20000);
+    await clock.run(() => G.snap.myTurn, 20000);   // the computer in Hana's seat ends her turn
+    const t = G.snap.pub.total; await act(G, { add: 2 });
+    const g = [G.snap.seats[0].name, G.snap.isHost, G.snap.pub.total === t + 2], h = [bye.ok, H.errors, note(), H.said.slice(n).includes("left")];
+    await T.done();
+    assert.deepEqual(g, ["Hana (computer)", true, true]);
+    if (who.host) return;                          // the old host's own faults
+    assert.deepEqual(h, [true, [], false, false]);
+  });
+}
+await check("a room closed in the lobby still says so; two taps on Leave are one", async () => {
+  const T = await table({ seats: ["human", "empty"] });
+  const { H, G, drive, clock } = T;
+  await drive(H.o.close()); await clock.run(() => false, 5000);
+  assert.equal(G.snap.status, "closed");          // closed in the middle of a game: the friend is told
+  const T2 = (await T.done(), await table({ seats: ["human", "empty"] }));
+  const both = await T2.drive(Promise.all([T2.H.o.leave(), T2.H.o.leave()]));
+  const e = T2.H.errors.slice(); await T2.done();
+  assert.deepEqual([both.map((x) => x.ok), e], [[true, true], []]);
 });
 
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);
