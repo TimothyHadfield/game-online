@@ -40,3 +40,4 @@
 - **Asked:** friend ratings, records against each other and invites for the online games (plan `_profile/docs/friends-elo-plan.md`, phase 4).
 - **Built:** `matchId`, invite links, `noTakeover()` in online.js; rules block 12 + index for `matches`; browser tests `invite.browsers.mjs`, `match.browsers.mjs`, shared helper `pair.mjs`.
 - **Verified:** full `npm test` exit 0; new checks seen failing on the old rules / old online.js. Deployed.
+- **Later the same day (rating, slices 4 and 5):** no change to online.js or the rules. `match.browsers.mjs` got `PART=record|rating` and `OLD=<folder>`; drivers for Stratego and Battleship in `pair.mjs`. In WebKit both players' pages sometimes got no news from the Firestore emulator although the server had both results: the profile's Firebase now uses another host name in the tests than the room's (`EMU_HOST`), and the kit asks again by plain request. The cause is reasoned, not proven.
