@@ -27,7 +27,7 @@ async function room(A, B, na = "Ann", nb = "Ben") {
 }
 const both = (P) => Promise.all(P.map((p) => until(p, () => { const m = Profile.match.state(); return m && m.st === "on"; })));
 /** Both go home, whatever is asked on the way. */
-const quit = async (...P) => { for (const p of P.reverse()) { p.setDefaultTimeout(15000); await (await p.$(".endcard [data-act=new]") ? G.leave(p) : G.ask(p)).catch(() => {}); const b = await p.waitForSelector(".pf-ask [data-a='1'], .confirm-back [data-c='yes'], .confirm-back [data-a='yes']", { timeout: 8000 }).catch(() => null); if (b) await b.click().catch(() => {}); p.setDefaultTimeout(60000); await p.waitForTimeout(1500); } };
+const quit = async (...P) => { for (const p of P.reverse()) { p.setDefaultTimeout(15000); await (await p.$(".endcard [data-act=new]") ? G.leave(p) : G.ask(p)).catch(() => {}); const b = await p.waitForSelector(".pf-ask [data-a='1'], .confirm-back [data-c='yes'], .confirm-back [data-a='yes'], h3:has-text('Leave this room?') ~ .row [data-go]", { timeout: 8000 }).catch(() => null); if (b) await b.click().catch(() => {}); p.setDefaultTimeout(60000); await p.waitForTimeout(1500); } };
 const helped = (p) => G.helped(p);
 await warm();
 try {
