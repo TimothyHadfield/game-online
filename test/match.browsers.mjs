@@ -58,7 +58,7 @@ try {
       await p.goto(s.url() + "#friends"); if (p === H) await signIn(H, "Ann");
       const seen = () => p.waitForFunction((r) => new RegExp(r).test(document.querySelector("#fr-list").innerText), re, { timeout: 30000 });
       await seen().catch(() => p.reload().then(seen)).catch(() => {}); // the emulator's stream can hang on "Loading…" in WebKit
-      const t = (await p.innerText("#fr-list")).replace(/\s+/g, " "); ok(new RegExp(re).test(t), `Hub, ${who}: ${t}`);
+      const t = (await p.innerText("#fr-list")).replace(/\s+/g, " "); ok(new RegExp(re).test(t) && !/2–0|0–2/.test(t), `Hub, ${who}: ${t}`); // 2–0 after one game: Battleship counted it again on a reload
     }
     if (shots) {
       await A.waitForTimeout(800); await A.click("#fr-list summary"); await A.waitForTimeout(300); await A.screenshot({ path: `${shots}/hub-friends-393.png` });
