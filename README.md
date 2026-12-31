@@ -37,8 +37,13 @@ export const game = {
   privateView(state, seat) { return {...} },             // ONLY this seat's secrets (hand, role, …)
   bot(ctx, seat, rng) { return action },                 // ctx = { pub, mine, state } — use pub+mine to play fair
   isOver(state) { return bool },
+  skipBot(state, seat) { return bool },                  // OPTIONAL. true = a computer leaves this step to the people
 };
 ```
+
+`skipBot` is for a step any person may tap on (counting the cards): `toAct` lists everyone, and a computer that took
+over a seat would otherwise move it on after `botDelayMs`. It is only heard while a person is in `toAct` too, so a
+table can't hang. It runs on the host's device, so it works as soon as the host has it.
 
 Rules of thumb:
 - **`state` must survive `JSON.stringify`** (no Maps, Sets, class instances, functions, `undefined` in arrays).
@@ -201,15 +206,15 @@ Keep games under it:
 
 ## Changelog
 
-- **2026-12-31 — leaving always finishes, and coming back always works. Stamp 7d6c672b. Re-copy `online.js`.**
+- **2026-12-31 — leaving always finishes, and coming back always works; optional `skipBot`. Stamp 0c088fd4. Re-copy `online.js`.**
   `leave()` and `close()` answer within about 3 s, also with no connection or the daily limit used up (they used to wait
   for ever). The goodbye is now one transaction, which the library never keeps for later: this page tries it again every
   10 s for 5 minutes, and stops the moment the player goes back into that room; one already on its way is refused by the
   server once they are back. `joinRoom` by code also takes back a goodbye the host hadn't read. `resume()` answers false
   with no internet but **keeps the room** for the next try; it is forgotten only when the server says it's gone, closed or
   not yours. A join whose save is refused is tried again after 5 s (said once). After status "closed" the page stops
-  listening (`online.code` is null), so strangers on the same code never show up. No API or rules change; works with older
-  copies in one room. v2.test.mjs: 13 checks fail on b68202f2, and old + new are run together; online.test.mjs parts 14-17 are
+  listening (`online.code` is null), so strangers on the same code never show up. New optional `game.skipBot(state, seat)`
+  (section 2; made for Cribbage's counting). No other API and no rules change; works with older copies in one room. v2.test.mjs: 13 checks fail on b68202f2, and old + new are run together; online.test.mjs parts 14-17 are
   the goodbye on the real rules. **Game side:** a game that throws away its own "I was online" mark when `resume()` is
   false should keep it, or the player still isn't put back.
 

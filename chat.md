@@ -2,8 +2,9 @@
 
 ## 2026-12-31 — code review fixes: leaving, resume, joins, closed rooms (builder `fix-kits`)
 - **Asked (manager):** fix findings 3-6 of `manager-data/code-review-2026-12-31/game-kits.md` in the kit only; old and new copies must play in one room; a leave done in about 3 s; a late goodbye must never remove someone who is back.
-- **Built:** online.js **7d6c672b**. The goodbye is one transaction (the library doesn't queue those), retried by the page and cancelled by a rejoin. Details: README changelog, progress.md Status.
-- **Verified:** v2 54 pass (13 fail on b68202f2), local 7, quota-pending 4, all emulator suites green on the laptop. No browser, no phone, no live project.
+- **Asked later the same day:** a small optional hook so a computer that takes over a seat doesn't rush Cribbage's counting: `skipBot`.
+- **Built:** online.js **0c088fd4**. The goodbye is one transaction (the library doesn't queue those), retried by the page and cancelled by a rejoin. Details: README changelog, progress.md Status.
+- **Verified:** v2 58 pass (13 fail on b68202f2, 2 more without `skipBot`), local 7, quota-pending 4, all emulator suites green on the laptop. No browser, no phone, no live project.
 - **Open:** not in any game; the rollout list is `manager-data/briefs/kit-rollout-2026-12-31.md`. `createRoom` with no answer needs Tim's words.
 
 ## 2026-12-16 — Find players + 2-digit room codes

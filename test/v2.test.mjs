@@ -36,14 +36,14 @@ async function check(label, fn) {
 }
 
 // host / guest: another copy of online.js for that player (friends' phones update at different times)
-async function table({ seats = ["human", "empty", "computer", "computer"], host = ONLINE, guest = ONLINE, start = true, join = true } = {}) {
+async function table({ seats = ["human", "empty", "computer", "computer"], host = ONLINE, guest = ONLINE, start = true, join = true, game = count } = {}) {
   const clock = makeClock(); clock.install();
   const sdk = makeSdk(clock); sdk.rulesCheckUpdatedAt = true;
   const load = async (f) => (await import(pathToFileURL(f).href + "?" + Math.random())).createOnline;
   const copy = { host: await load(host), guest: await load(guest) };
   const mk = (name) => {
     const createOnline = copy[name];
-    const o = createOnline({ game: count, gameId: "count", sdk, appName: name, botDelayMs: 500 });
+    const o = createOnline({ game, gameId: "count", sdk, appName: name, botDelayMs: 500 });
     const c = { o, snap: null, seen: [], errors: [], said: [] };
     o.on("change", (s) => { c.snap = s; c.said.push(s.status); if (s.pub) c.seen.push(s.pub.total + "@" + (s.toAct || []).join(",")); });
     o.on("error", (m) => c.errors.push(m));
@@ -764,6 +764,56 @@ await check("the room closes, or the player leaves, while a join waits for the h
     await clock.wait(25000); const code = G.o.code; await T.done();
     assert.deepEqual([how, end && end.ok, code], [how, false, null]);
   }
+});
+
+// ---- skipBot: a step any person may tap on (counting the cards), which a computer must not rush (Cribbage)
+const showing = (over = {}) => ({
+  id: "count", minSeats: 2, maxSeats: 6,
+  setup: (n) => ({ n, step: 0, by: [] }),
+  toAct: (s) => (s.step >= 9 ? [] : Array.from({ length: s.n }, (_, i) => i)),
+  apply(s, seat) { s.step++; s.by.push(seat); return s; },
+  publicView: (s) => ({ step: s.step, by: s.by }), privateView: () => ({}),
+  bot: () => ({ next: 1 }), isOver: (s) => s.step >= 9, skipBot: () => true, ...over,
+});
+
+await check("skipBot: a computer that took over a seat leaves the step to the person, who can still tap on", async () => {
+  const T = await table({ seats: ["human", "empty"], game: showing() }), { H, G, act, clock, drive } = T;
+  await act(H, { next: 1 }); await act(G, { next: 1 }); await clock.wait(5000);
+  assert.equal(H.snap.pub.step, 2);
+  await drive(G.o.leave());
+  await clock.run(() => H.snap.seats[1].kind === "computer", 10000);
+  await clock.wait(60000);
+  const kind = H.snap.seats[1].kind, step = H.snap.pub.step;
+  await act(H, { next: 1 }); await clock.wait(5000);
+  const after = H.snap.pub.by; await T.done();
+  assert.deepEqual([kind, step, after], ["computer", 2, [0, 1, 0]]);
+});
+
+await check("skipBot: with no person able to act the computer goes on, so a table never hangs", async () => {
+  const T = await table({ seats: ["human", "empty", "computer"], game: showing({ toAct: (s) => (s.step >= 9 ? [] : s.step < 1 ? [0] : [2]) }) }), { H, act, clock } = T;
+  await act(H, { next: 1 }); await clock.wait(20000);
+  const by = H.snap.pub.by; await T.done();
+  assert.deepEqual(by, [0, 2, 2, 2, 2, 2, 2, 2, 2]);
+});
+
+await check("skipBot: a game without it, one that answers false, and one that throws all play as before", async () => {
+  for (const skipBot of [undefined, () => false, () => { throw new Error("oops"); }]) {
+    const T = await table({ seats: ["human", "empty", "computer"], game: showing({ skipBot }) }), { H, clock } = T;
+    await clock.wait(20000);
+    const by = H.snap.pub.by, errors = H.errors; await T.done();
+    assert.deepEqual([by, errors], [Array(9).fill(2), []]);
+  }
+});
+
+await check("skipBot: asked per seat and per step; the same in a local game", async () => {
+  const game = showing({ skipBot: (s, seat) => seat === 1 || s.step >= 2 });
+  const T = await table({ seats: ["human", "empty", "computer", "computer"], game: showing({ skipBot: (s, seat) => seat === 2 || s.step >= 2 }) });
+  await T.clock.wait(20000);
+  const online = T.H.snap.pub.by;
+  const L = (await import(pathToFileURL(ONLINE).href + "?" + Math.random())).createLocal({ game, seats: ["human", "computer", "computer"], botDelayMs: 500 });
+  L.start(); await T.clock.wait(20000);
+  const local = L.state.by; L.close(); await T.done();
+  assert.deepEqual([online, local], [[3, 3], [2, 2]]);
 });
 
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);

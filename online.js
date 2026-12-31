@@ -129,6 +129,12 @@ function step(game, state, seat, action, rng) {
 const botCtx = (game, state, seat) => ({
   pub: game.publicView(state), mine: game.privateView(state, seat), state,
 });
+/** Optional game.skipBot(state, seat): leave this step to the people. Only heard while a person can act too, so
+ *  a table can't hang. kind(seat) = who sits there now. */
+const skipped = (game, state, seat, kind) => {
+  if (typeof game.skipBot !== "function" || !game.toAct(state).some((s) => kind(s) === "human")) return false;
+  try { return !!game.skipBot(state, seat); } catch (e) { return false; }
+};
 
 // ======================================================================
 // LOCAL ROOM — same events and shape as an online room, no network.
@@ -155,13 +161,14 @@ export function createLocal({ game, seats, options = {}, botDelayMs = 600, rng =
 
   function scheduleBots() {
     if (timer || closed || game.isOver(state)) return;
-    const bots = game.toAct(state).filter((s) => S[s].kind === "computer");
+    const kind = (s) => S[s].kind;
+    const bots = game.toAct(state).filter((s) => kind(s) === "computer" && !skipped(game, state, s, kind));
     if (!bots.length) return;
     timer = setTimeout(() => {
       timer = null;
       try {
         for (const b of bots) {
-          if (game.isOver(state) || !game.toAct(state).includes(b)) continue;
+          if (game.isOver(state) || !game.toAct(state).includes(b) || skipped(game, state, b, kind)) continue;
           state = step(game, state, b, game.bot(botCtx(game, state, b), b, rng), rng);
         }
       } catch (e) { ev.emit("error", e); return; }
@@ -1328,14 +1335,15 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   function scheduleBots() {
     if (actingHost) idleCheck();
     if (!actingHost || leavingCode || botTimer || !hostState || !room || room.status !== "playing" || game.isOver(hostState)) return;
-    const bots = game.toAct(hostState).filter((s) => room.seats[s] && room.seats[s].kind === "computer");
+    const kind = (s) => room && room.seats[s] && room.seats[s].kind;
+    const bots = game.toAct(hostState).filter((s) => kind(s) === "computer" && !skipped(game, hostState, s, kind));
     if (!bots.length) return;
     botTimer = setTimeout(async () => {
       botTimer = null;
       if (!actingHost || !hostState) return;
       try {
         for (const s of bots) {
-          if (game.isOver(hostState) || !game.toAct(hostState).includes(s)) continue;
+          if (game.isOver(hostState) || !game.toAct(hostState).includes(s) || skipped(game, hostState, s, kind)) continue;
           hostState = step(game, hostState, s, game.bot(botCtx(game, hostState, s), s, rng), rng);
           stepped();
         }
