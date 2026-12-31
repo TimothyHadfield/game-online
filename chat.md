@@ -1,5 +1,11 @@
 # chat — game-online
 
+## 2026-12-31 — code review fixes: leaving, resume, joins, closed rooms (builder `fix-kits`)
+- **Asked (manager):** fix findings 3-6 of `manager-data/code-review-2026-12-31/game-kits.md` in the kit only; old and new copies must play in one room; a leave done in about 3 s; a late goodbye must never remove someone who is back.
+- **Built:** online.js **7d6c672b**. The goodbye is one transaction (the library doesn't queue those), retried by the page and cancelled by a rejoin. Details: README changelog, progress.md Status.
+- **Verified:** v2 54 pass (13 fail on b68202f2), local 7, quota-pending 4, all emulator suites green on the laptop. No browser, no phone, no live project.
+- **Open:** not in any game; the rollout list is `manager-data/briefs/kit-rollout-2026-12-31.md`. `createRoom` with no answer needs Tim's words.
+
 ## 2026-12-16 — Find players + 2-digit room codes
 - **Asked (manager, Tim's words):** "find user" button because so few people are online; codes "only like 2 digit numbers". Roll out to every game on the shared copy + Mystery Face (+ Same Word, added mid-task).
 - **Decided:** separate open-room board `games/{g}/open/{code}` (lobby fields only) instead of listing rooms; host re-posts every 3 min while visible, finders hide after 7 min; codes 10–99 checked with a getDoc before the write; drop-in `findPlayers()` that drives the game's own code box + Join/Create so lobbies stay the same.

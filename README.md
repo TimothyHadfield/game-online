@@ -149,7 +149,8 @@ table with the old hand.
 | Presence | Heartbeat while the tab is visible: the host every 15 s **only while the table waits on the host** (lobby, its own turn, a computer's turn), otherwise every 60 s; players every 60 s. A room write counts as a host beat, a sent move as a player's beat. Friends listen only to the host's presence doc (not the whole collection). A player is "offline" after 130 s, the host after 40 s. |
 | Away on your turn | If the table waits on a player who is **offline** for the turn timeout (default **60 s**, room option `turnTimeoutSec`, `0` = never), the host's browser lets a computer play that seat (`seats[i].auto`). The seat stays theirs: when their phone comes back (reload, rejoin, screen on, or any tap) it's handed back. Players who are online are never hurried. |
 | Host leaves | `leave()` hands hosting to another online player, in the middle and after the end, so the others keep the result on screen. With nobody else online it deletes the room; a page still showing a finished game keeps it as it was. If the host just vanishes, the lowest online seat takes over once the table waits on the host (≥10 s) and the host has shown no sign for 40 s (beat, room write or answer); the rules check both the presence doc and the room's `updatedAt` are over 40 s old. Measured 43 s on the emulator. One missed beat does not trigger it. The new host reloads the full state (3 tries) and carries on; moves batched but not yet saved by the old host are lost (at most ~20 s of play). |
-| Reload | `resume()` reattaches (anonymous login persists in the browser). |
+| Leaving with no answer | `leave()` / `close()` never take more than about 3 s. The goodbye then goes on by itself while the page is open (every 10 s, 5 minutes); after that the "away" rules above take over. Going back into the room cancels it. |
+| Reload | `resume()` reattaches (anonymous login persists in the browser). False with no internet, but the room is kept for the next try. |
 | Cleanup | `close()` deletes everything. Abandoned rooms: every doc has `expireAt` (2 days ahead, refreshed on each write; rules refuse more than 3). Firestore TTL needs billing, so instead **the rules let anyone list and delete only expired docs**, and `createRoom` sweeps up to 25 expired docs per collection (at most once per 6 h per browser). |
 
 ## 5. Free-tier budget (whole project, all 13 games share it)
@@ -199,6 +200,18 @@ Keep games under it:
 - The security rules are tested once, here (`cd test && npm test`). Games don't redo it.
 
 ## Changelog
+
+- **2026-12-31 — leaving always finishes, and coming back always works. Stamp 7d6c672b. Re-copy `online.js`.**
+  `leave()` and `close()` answer within about 3 s, also with no connection or the daily limit used up (they used to wait
+  for ever). The goodbye is now one transaction, which the library never keeps for later: this page tries it again every
+  10 s for 5 minutes, and stops the moment the player goes back into that room; one already on its way is refused by the
+  server once they are back. `joinRoom` by code also takes back a goodbye the host hadn't read. `resume()` answers false
+  with no internet but **keeps the room** for the next try; it is forgotten only when the server says it's gone, closed or
+  not yours. A join whose save is refused is tried again after 5 s (said once). After status "closed" the page stops
+  listening (`online.code` is null), so strangers on the same code never show up. No API or rules change; works with older
+  copies in one room. v2.test.mjs: 13 checks fail on b68202f2, and old + new are run together; online.test.mjs parts 14-17 are
+  the goodbye on the real rules. **Game side:** a game that throws away its own "I was online" mark when `resume()` is
+  false should keep it, or the player still isn't put back.
 
 - **2026-12-30 (last) — a host whose save gets no answer is told. Stamp b68202f2. Re-copy `online.js`.**
   With the daily limit used up, or a connection that died unnoticed, a save is never refused: the Firebase library keeps
@@ -327,7 +340,7 @@ Keep games under it:
 | `firestore.rules`, `firestore.indexes.json` (sweep indexes), `firebase.json` | deployed to `th-board-games` (anonymous auth on) |
 | `test/real-smoke.mjs` | 2 clients play a full game on the REAL project (node) |
 | `test/v2.test.mjs`, `test/fakefs.mjs` | cost/batching checks on a billing fake with a virtual clock (no emulator) |
-| `test/quota-pending.mjs` | the real library against a small local server that refuses saves: "permission denied" rejects, a used-up limit stays pending (`DEPS=<folder with node_modules>` from a worktree) |
+| `test/quota-pending.mjs` | the real library against a small local server that refuses saves: "permission denied" rejects, a used-up limit stays pending, a transaction is given up after 5 tries and never sent later (`DEPS=<folder with node_modules>` from a worktree) |
 | `test/cost.mjs`, `test/emu-cost.mjs` | per-game write/read counts for every game (`node cost.mjs`), and the fake-vs-emulator cross-check |
 | `demo/` | High Card: hidden hands, simultaneous picks, computers, two-browser proof |
 | `test/rules.test.js` | emulator tests of the rules |

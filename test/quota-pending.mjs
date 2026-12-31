@@ -29,6 +29,11 @@ server.addService({ Write: { path: "/google.firestore.v1.Firestore/Write", reque
     });
   },
 });
+// A transaction goes another way: one plain Commit request per try (this is how online.js says goodbye since 2026-12-31).
+let commits = 0;
+server.addService({ Commit: { path: "/google.firestore.v1.Firestore/Commit", requestStream: false, responseStream: false, requestSerialize: raw, requestDeserialize: raw, responseSerialize: raw, responseDeserialize: raw } }, {
+  Commit(call, done) { commits++; if (answer) done({ code: answer, details: "refused" }); else done(null, Buffer.from("0a040a02080112020801", "hex")); },
+});
 const port = await new Promise((ok, no) => server.bindAsync("127.0.0.1:0", grpc.ServerCredentials.createInsecure(), (e, p) => (e ? no(e) : ok(p))));
 server.start();
 
@@ -52,9 +57,22 @@ const during = [full.state, tries];
 console.log(`resource-exhausted: ${during[0]} after 25 s, sent ${during[1]} time(s) by the library itself`);
 answer = 0; const t0 = Date.now(); await until(() => full.state !== "pending", 120000);
 console.log(`the server accepts writes again: ${full.state} ${((Date.now() - t0) / 1000).toFixed(1)} s later`);
+// The transaction: given up with the error, and nothing of it is sent later.
+const goodbye = (name) => {
+  const db = fs.getFirestore(initializeApp({ projectId: "demo-x", apiKey: "x" }, name)); fs.connectFirestoreEmulator(db, "127.0.0.1", port);
+  const s = { state: "pending", at: Date.now() };
+  fs.runTransaction(db, async (tx) => { tx.set(fs.doc(db, "a", "b"), { x: 1 }); }).then(() => { s.state = "saved"; }, (e) => { s.state = e.code; }).finally(() => { s.ms = Date.now() - s.at; });
+  return s;
+};
+answer = 8; commits = 0;
+const tx = goodbye("tx"); await until(() => tx.state !== "pending", 60000);
+const sent = commits; answer = 0; await until(() => false, 15000);
+console.log(`a transaction, resource-exhausted: ${tx.state} after ${tx.ms} ms and ${sent} tries; sent ${commits - sent} time(s) in the 15 s after`);
+const fine = goodbye("tx2"); await until(() => fine.state !== "pending", 10000);
 server.forceShutdown();
+assert.equal(tx.state, "resource-exhausted"); assert.equal(commits - sent, 1, "only the new one"); assert.equal(fine.state, "saved");
 assert.equal(no.state, "permission-denied");
 assert.equal(during[0], "pending"); assert.ok(during[1] >= 1);
 assert.equal(full.state, "saved");
-console.log("quota-pending: 3 passed");
+console.log("quota-pending: 4 passed");
 process.exit(0);

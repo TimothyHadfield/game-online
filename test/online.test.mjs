@@ -75,6 +75,56 @@ async function twoSeats(tag, options = {}) {
   return { H, G, code: m.code, R: "games/high-card/rooms/" + m.code };
 }
 
+// 14-17. The goodbye is one transaction (2026-12-31): the real rules let every kind of it through, and one that is
+// already on its way can't land any more once the player is back in the room.
+const doc = async (p) => { let d; await env.withSecurityRulesDisabled(async (ctx) => { const s = await fsMod.getDoc(fsMod.doc(ctx.firestore(), p)); d = s.exists() ? s.data() : null; }); return d; };
+if (want(14)) {
+  const { H, G, R } = await twoSeats("bye-guest"), uid = G.o.uid;
+  await until(() => G.snap.v > 0, "table"); await wait(500);
+  assert.ok(await doc(R + "/presence/" + uid), "gus's beat is there");
+  const t0 = Date.now(); assert.equal((await G.o.leave()).ok, true); assert.ok(Date.now() - t0 < 3000, "took " + (Date.now() - t0));
+  await until(() => H.snap.seats[1].kind === "computer", "gus's seat -> computer");
+  assert.equal(await doc(R + "/presence/" + uid), null); assert.deepEqual(G.errors.concat(H.errors), []);
+  assert.equal((await H.o.leave()).ok, true); assert.equal(await doc(R), null, "nobody left: the room is deleted");
+  ok("a guest leaves: seat to a computer, no 'present' note left; then the host leaves: room deleted, no errors");
+}
+if (want(15)) {
+  const { H, G, R, code } = await twoSeats("bye-host"), uid = H.o.uid;
+  assert.equal((await H.o.leave()).ok, true);
+  await until(() => G.snap.isHost && G.snap.seats[0].kind === "computer", "gus hosts");
+  assert.equal(await doc(R + "/presence/" + uid), null); assert.deepEqual(G.errors.concat(H.errors), []);
+  assert.equal((await doc(R)).uids.includes(uid), false); await G.o.leave();
+  ok("the host leaves mid-game: the friend hosts at once, no errors (" + code + ")");
+}
+if (want(16)) {
+  // Bo waits for an answer while the lobby's host is gone, then leaves: he isn't a member, so the rules hide "presence" from him
+  const H = client("bye-lobby-host"), B = client("bye-lobby-bo"), m = await H.o.createRoom({ name: "Hana", seats: ["human", "empty"], options: { handSize: 3 } });
+  await H.o._detach(); const j = B.o.joinRoom(m.code, "Bo");
+  await until(() => B.snap && B.snap.status === "joining", "asking"); await wait(1000);
+  assert.equal((await B.o.leave()).ok, true);
+  const note = await doc("games/high-card/rooms/" + m.code + "/joins/" + B.o.uid);
+  assert.equal(note && note.leave, true); assert.deepEqual(B.errors, []); assert.equal((await j).ok, false);
+  ok("leaving while still asking to join: the note says goodbye, no errors");
+}
+if (want(17)) {
+  // the commit is held back on its way; Gus comes back meanwhile
+  let open, held = 0; const gate = new Promise((r) => (open = r));
+  const slow = Object.assign({}, sdk, { firestore: Object.assign({}, counted, { runTransaction: (db, fn) => fsMod.runTransaction(db, async (tx) => { const r = await fn(tx); if (++held === 1) await gate; return r; }) }) });
+  const H = client("late-host"), o = createOnline({ game: highCard, gameId: "high-card", config: CONFIG, sdk: slow, emulator: EMU, appName: "late-gus", botDelayMs: 20 });
+  const said = [], errs = []; let snap; o.on("change", (s) => { snap = s; said.push(s.status); }); o.on("error", (e) => errs.push(e));
+  const m = await H.o.createRoom({ name: "Hana", seats: ["human", "empty"], options: { handSize: 3 } });
+  await o.joinRoom(m.code, "Gus"); await until(() => H.snap.seats[1].kind === "human", "gus seated"); await wait(1000);
+  const t0 = Date.now(), bye = await o.leave(), ms = Date.now() - t0;
+  assert.equal(bye.ok, true); assert.ok(ms >= 2900 && ms < 3600, "leave took " + ms); assert.equal(held, 1);
+  const back = await o.joinRoom(m.code, "Gus"); assert.equal(back.ok, true); await wait(1500);
+  const n = said.length; open(); await wait(5000);
+  assert.equal(H.snap.seats[1].name + "/" + H.snap.seats[1].kind, "Gus/human"); assert.equal(snap.mySeat, 1);
+  assert.equal(said.slice(n).includes("left"), false); assert.deepEqual(errs.concat(H.errors), []);
+  assert.equal(await doc("games/high-card/rooms/" + m.code + "/joins/" + o.uid), null);
+  await o.leave(); await H.o.leave();
+  ok("a goodbye still on its way when the player is back: the server refuses it, the seat stays");
+}
+
 // 10. AFK (Clocktower, Clue): an away player's turn waits the room's timeout,
 // then a computer plays the seat; the same phone gets it back when it returns.
 if (want(10)) {

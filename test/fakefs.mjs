@@ -123,7 +123,7 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
     + (ops.some((o) => o.kind === "room" && o.type === "update" && store.get(o.path) && store.get(o.path).hostUid !== o.uid) ? 1 : 0);
 
   const held = [];
-  async function commit(db, ops) {
+  async function commit(db, ops, read = null) {
     const uid = uidOf(db);
     await sleep(LAT);
     for (const o of ops) { o.uid = uid; o.kind = kindOf(o.path); }
@@ -135,6 +135,7 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
       if (sdk.rollback) notify(ops.map((o) => o.path).filter((p) => store.has(p)), uid);
       throw Object.assign(new Error(no), { code: no });
     }
+    if (read) for (const [p, d] of read) if (store.get(p) !== d) throw Object.assign(new Error("changed since it was read"), { code: "aborted" });
     for (const o of ops) checkWrite(uid, o);
     if (ops.some((o) => o.type === "update" && !store.has(o.path))) throw Object.assign(new Error("No document to update"), { code: "not-found" });
     const b = B(uid);
@@ -222,16 +223,31 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
       };
       return b;
     },
+    // Like the real library (quota-pending.mjs): a transaction is never kept for later. What it read must still be the
+    // same when it lands; a passing error is tried 5 times and then thrown. sdk.hang: the server answers with an error,
+    // or, if it says "dead", nothing ever comes back.
     async runTransaction(db, fn) {
-      const ops = [];
-      const tx = {
-        async get(ref) { B(uidOf(db)).reads++; return docSnap(ref.path, store.get(ref.path), db); },
-        update(ref, data) { ops.push({ type: "update", path: ref.path, data }); return tx; },
-        set(ref, data) { ops.push({ type: "set", path: ref.path, data }); return tx; },
-      };
-      const r = await fn(tx);
-      await commit(db, ops);
-      return r;
+      for (let i = 0; ; i++) {
+        const ops = [], read = new Map();
+        const tx = {
+          async get(ref) { await sleep(LAT); B(uidOf(db)).reads++; read.set(ref.path, store.get(ref.path)); return docSnap(ref.path, store.get(ref.path), db); },
+          update(ref, data) { ops.push({ type: "update", path: ref.path, data }); return tx; },
+          set(ref, data) { valid(data); ops.push({ type: "set", path: ref.path, data }); return tx; },
+          delete(ref) { ops.push({ type: "delete", path: ref.path }); return tx; },
+        };
+        try {
+          const r = await fn(tx);
+          for (const o of ops) o.kind = kindOf(o.path);
+          const no = ops.length && sdk.hang && sdk.hang(uidOf(db), ops);
+          if (no === "dead") await new Promise(() => {});
+          if (no) { await sleep(LAT); throw Object.assign(new Error("resource-exhausted"), { code: "resource-exhausted" }); }
+          if (ops.length) await commit(db, ops, read);
+          return r;
+        } catch (e) {
+          if (i >= 4 || !/^(aborted|unavailable|resource-exhausted|deadline-exceeded|internal|unknown)$/.test(String(e && e.code))) throw e;
+          await sleep(1000 * 2 ** i);
+        }
+      }
     },
   };
   let uidSeq = 0;
