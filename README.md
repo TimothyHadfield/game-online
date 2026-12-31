@@ -75,7 +75,7 @@ online.on("error", (msg) => toast(msg));           // plain-English message
 await online.resume();                              // true if a reload put us back in our room
 const { ok, code, message } = await online.createRoom({ name: "Tim",
       seats: ["human", "empty", "computer", "empty"], options: { jackOfDiamonds: true } });
-await online.joinRoom("K7M2Q", "Sam");              // { ok, seat } or { ok:false, message }
+await online.joinRoom("K7M2Q", "Sam");              // { ok, seat } or { ok:false, message } (left:true = you left first: say nothing)
 await online.setSeat(2, "empty" | "computer");      // host, lobby. During play: "computer" (plays the seat; the owner's phone can take it back) or "open" (offer it up)
 online.on("seatRequest", (rq) => ask(rq));          // OPTIONAL. host: rq = { uid, name, seat, seatName, allow(), deny() }
 await online.allowSeat(uid); await online.denySeat(uid);   // host: same as rq.allow() / rq.deny()
@@ -154,7 +154,7 @@ table with the old hand.
 | Presence | Heartbeat while the tab is visible: the host every 15 s **only while the table waits on the host** (lobby, its own turn, a computer's turn), otherwise every 60 s; players every 60 s. A room write counts as a host beat, a sent move as a player's beat. Friends listen only to the host's presence doc (not the whole collection). A player is "offline" after 130 s, the host after 40 s. |
 | Away on your turn | If the table waits on a player who is **offline** for the turn timeout (default **60 s**, room option `turnTimeoutSec`, `0` = never), the host's browser lets a computer play that seat (`seats[i].auto`). The seat stays theirs: when their phone comes back (reload, rejoin, screen on, or any tap) it's handed back. Players who are online are never hurried. |
 | Host leaves | `leave()` hands hosting to another online player, in the middle and after the end, so the others keep the result on screen. With nobody else online it deletes the room; a page still showing a finished game keeps it as it was. If the host just vanishes, the lowest online seat takes over once the table waits on the host (≥10 s) and the host has shown no sign for 40 s (beat, room write or answer); the rules check both the presence doc and the room's `updatedAt` are over 40 s old. Measured 43 s on the emulator. One missed beat does not trigger it. The new host reloads the full state (3 tries) and carries on; moves batched but not yet saved by the old host are lost (at most ~20 s of play). |
-| Leaving with no answer | `leave()` / `close()` never take more than about 3 s. The goodbye then goes on by itself while the page is open (every 10 s, 5 minutes); after that the "away" rules above take over. Going back into the room cancels it. |
+| Leaving with no answer | `leave()` / `close()` never take more than about 3 s. The goodbye then goes on by itself while the page is open (every 10 s, 5 minutes); after that the "away" rules above take over. Going back into the room cancels it, also through a new `createOnline()` on the same page. |
 | Reload | `resume()` reattaches (anonymous login persists in the browser). False with no internet, but the room is kept for the next try. |
 | Cleanup | `close()` deletes everything. Abandoned rooms: every doc has `expireAt` (2 days ahead, refreshed on each write; rules refuse more than 3). Firestore TTL needs billing, so instead **the rules let anyone list and delete only expired docs**, and `createRoom` sweeps up to 25 expired docs per collection (at most once per 6 h per browser). |
 
@@ -206,7 +206,16 @@ Keep games under it:
 
 ## Changelog
 
-- **2026-12-31 — leaving always finishes, and coming back always works; optional `skipBot`. Stamp 0c088fd4. Re-copy `online.js`.**
+- **2026-12-31 (late) — a goodbye belongs to the page, and a join you left ends quietly. Stamp ff38d24e. Re-copy `online.js`.**
+  Going back into a room now also stops the goodbye when the game made a **new** `createOnline()` in between (Bank and
+  Battleship do), or was in another room meanwhile: before, the old goodbye landed later and the seat went to a computer.
+  Leaving while the host hasn't answered your join ends that `joinRoom` at once with `{ ok: false, message: "", left: true }`
+  and takes the ask back (before: up to 20 s later "No free seat in that room.", or you were seated in a room you had
+  left). A second tap on Join gives both calls the same answer. **Game side:** after `joinRoom`, say nothing when
+  `r.left` (a game with `r.message || "…"` would show its own words). No rules change; works with older copies.
+  v2.test.mjs: 5 new checks fail on 0c088fd4.
+
+- **2026-12-31 — leaving always finishes, and coming back always works; optional `skipBot`. Stamp 0c088fd4 (never in a game). Re-copy `online.js`.**
   `leave()` and `close()` answer within about 3 s, also with no connection or the daily limit used up (they used to wait
   for ever). The goodbye is now one transaction, which the library never keeps for later: this page tries it again every
   10 s for 5 minutes, and stops the moment the player goes back into that room; one already on its way is refused by the

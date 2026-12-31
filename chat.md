@@ -1,5 +1,11 @@
 # chat — game-online
 
+## 2026-12-31 (late) — after an outside critic (builder `fix-kits`)
+- **Asked (manager):** a goodbye still pending must also stop when the player comes back through a new `createOnline()`; an abandoned join must end quietly. Kit only.
+- **Built:** online.js **ff38d24e**. Goodbyes at module level; joins numbered. Found on the way: leaving while the ask was still being sent put the player in the room anyway; fixed too.
+- **Verified:** v2 64 pass (5 fail on 0c088fd4), local 7, all emulator suites on the laptop. No browser, no phone, no live project.
+- **Open:** games should say nothing when `joinRoom` gives `left: true` (in the rollout list).
+
 ## 2026-12-31 — code review fixes: leaving, resume, joins, closed rooms (builder `fix-kits`)
 - **Asked (manager):** fix findings 3-6 of `manager-data/code-review-2026-12-31/game-kits.md` in the kit only; old and new copies must play in one room; a leave done in about 3 s; a late goodbye must never remove someone who is back.
 - **Asked later the same day:** a small optional hook so a computer that takes over a seat doesn't rush Cribbage's counting: `skipBot`.

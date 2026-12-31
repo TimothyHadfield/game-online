@@ -96,6 +96,9 @@ function emitter() {
     count(ev) { return (fns[ev] || []).length; },
   };
 }
+// The goodbyes this page has said, by game, room and player: { c, made, off, p, left }. off = no longer wanted,
+// left = the leave() it belongs to.
+const byes = new Map();
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 /** true once p has settled, false if that takes longer than ms (p itself goes on). */
 const within = (p, ms) => Promise.race([p.then(() => true, () => true), pause(ms).then(() => false)]);
@@ -461,6 +464,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
 
   // ------------------------------------------------------------ rooms
   async function createRoom({ name, seats = ["human", "empty"], options = {} } = {}) {
+    turn++; latest = null;
     try { await ready(); } catch (e) { return fail(e); }
     await detach();
     const S = normSeats(seats);
@@ -496,12 +500,24 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     return fail(new Error("Couldn't make a room code. Try again."));
   }
 
-  /** made (optional): the room's createdAt from an invite link, so an old link never enters a new room with the same code. */
-  async function joinRoom(c, name, { made = 0 } = {}) {
-    try { await ready(); } catch (e) { return fail(e); }
+  let turn = 0;                 // goes up with every join, new room and leave
+  let asked = null;             // { name, p }: my ask to join that has no answer yet; p = the write of it
+  let endAsk = null;            // ends the wait for the host, quietly
+  let latest = null;            // the newest join's promise; none after a leave or a new room
+
+  /** made (optional): the room's createdAt from an invite link, so an old link never enters a new room with the same code.
+   *  Left before the host answered: { ok: false, message: "", left: true }, nothing to show. Asked again meanwhile (a second
+   *  tap): the first ask gets the answer of the second. */
+  function joinRoom(c, name, o) { return (latest = join(c, name, o)); }
+  async function join(c, name, { made = 0 } = {}) {
+    const my = ++turn, dropped = () => turn !== my;
+    const quiet = () => (dropped() && latest) || { ok: false, message: "", left: true }, no = (e) => (dropped() ? quiet() : fail(e));
+    try { await ready(); } catch (e) { return no(e); }
+    if (dropped()) return quiet();
     c = String(c || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
     if (!c) return fail(new Error("Type the room code first."));
     const said = await stopBye(c);
+    if (dropped()) return quiet();
     await detach();
     let snap;
     try {
@@ -509,7 +525,8 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       snap = await F.getDoc(P.room(c));
       // Still listed, but a goodbye from before a reload may be waiting for a host who is away: take it back, look again.
       if (!said && snap.exists() && snap.data().uids.includes(me) && await takeBackBye(c)) snap = await F.getDoc(P.room(c));
-    } catch (e) { return fail(e); }
+    } catch (e) { return no(e); }
+    if (dropped()) return quiet();
     if (!snap.exists()) return fail(new Error("No room with that code."));
     const r = snap.data();
     if (made && tsMillis(r.createdAt) !== made) return fail(new Error("That invite is for an old room."));
@@ -528,8 +545,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     const TAKEN = "That seat belongs to someone else, ask the host.";
     const note = P.join(me);     // (this page may be out of the room, without a code, by the time it's used)
     try {
-      await F.setDoc(note, { name: nm, leave: false, at: F.serverTimestamp(), expireAt: expireAt() });
-    } catch (e) { code = null; return fail(e); }
+      asked = { name: nm, p: F.setDoc(note, { name: nm, leave: false, at: F.serverTimestamp(), expireAt: expireAt() }) };
+      await asked.p;
+    } catch (e) { if (dropped()) return quiet(); asked = null; code = null; return fail(e); }
+    if (dropped()) return quiet();                               // (leave() takes the note back)
     joinPending = true;
     askingHost = needsOk;
     await attach(c);
@@ -537,7 +556,8 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     return await new Promise((resolve) => {
       let seenNote = false;
       let over = false;
-      const stop = () => { over = true; clearTimeout(t); clearInterval(poll); off(); unsubNote(); joinPending = false; askingHost = false; };
+      const stop = () => { over = true; clearTimeout(t); clearInterval(poll); off(); unsubNote(); joinPending = false; askingHost = false; asked = null; endAsk = null; };
+      endAsk = () => { stop(); resolve(quiet()); };
       // Belt and braces while the host decides: if the note-deleted event is
       // ever missed, notice the answer anyway (1 read per 5 s, only while asking).
       const NO = needsOk ? TAKEN : "No free seat in that room.";
@@ -546,7 +566,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       }, 5000) : null;
       const refuse = async (msg) => {
         if (over) return;
-        if (code !== c) { over = true; clearTimeout(t); clearInterval(poll); off(); unsubNote(); resolve({ ok: false, message: msg }); return; }   // left, or in another room: nothing to say
+        if (code !== c) { endAsk(); return; }   // in another room: nothing to say
         stop(); await detach(); resolve(fail(new Error(msg)));
       };
       // The host deletes the note once it has decided. Ask the server whether
@@ -581,10 +601,12 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   /** Re-enter the last room after a reload. Resolves true if back in. The room is only forgotten when the server says
    *  it's gone, closed or no longer ours: with no internet the answer is false and the next try can still work. */
   async function resume() {
-    const saved = store.get(RESUME_KEY);
+    let saved = store.get(RESUME_KEY);
     if (!saved || !saved.code) return false;
     try {
       await ready();
+      const b = byes.get(byeKey(saved.code));
+      if (b && b.left) { await b.left; saved = store.get(RESUME_KEY); if (!saved || !saved.code) return false; }   // leaving it right now
       const snap = await F.getDoc(P.room(saved.code));
       if (!snap.exists() || !snap.data().uids.includes(me) || snap.data().status === "closed") { store.del(RESUME_KEY); return false; }
       backAt = Date.now();
@@ -1464,29 +1486,39 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   // ------------------------------------------------------------ leaving
   // 2026-12-31: a goodbye used to be ordinary writes, which the library keeps for as long as nobody answers: Leave then
   // never finished, and the goodbye could land long after the player had come back. It is now a transaction (never
-  // queued) that this page repeats itself, and drops when the player goes back into that room. Leave waits BYE_MS.
+  // queued) that this page repeats itself, and drops when the player goes back into that room, also through another
+  // createOnline() (so the goodbyes are kept for the whole page, in `byes`). Leave waits BYE_MS.
   let leaveP = null, leavingCode = null;   // leavingCode: we are handing this room over and no longer listen to it
-  let bye = null;                          // { c, made, off, p }: the last goodbye; off = no longer wanted
-  const newBye = () => (bye = { c: code, made: madeAt(), off: false, p: Promise.resolve() });
+  const byeKey = (c) => [gameId, c, me].join("/");
+  const newBye = () => { const b = { c: code, made: madeAt(), off: false, p: Promise.resolve(), left: null }; byes.set(byeKey(code), b); return b; };
+  const forget = (c) => { const s = store.get(RESUME_KEY); if (!s || s.code === c) store.del(RESUME_KEY); };   // (not a room entered meanwhile)
   const passing = (e) => /unavailable|resource-exhausted|deadline-exceeded|aborted|cancelled|internal|unknown|network/.test(String((e && e.code) || ""));
 
   /** Leave the room, within about 3 seconds. The host hands over to another online player, or closes it. */
-  function leave() { return leaveP || (leaveP = goAway().finally(() => { leaveP = null; leavingCode = null; })); }
-  async function goAway() {
-    if (!room || !code || gone) { await detach(); return { ok: true }; }
-    const c = code, b = newBye();
+  function leave() {
+    if (leaveP) return leaveP;
+    turn++; latest = null;
+    const ask = asked, b = code && !gone && (room || ask) ? newBye() : null;
+    if (endAsk) endAsk();
+    leaveP = goAway(b, ask).finally(() => { leaveP = null; leavingCode = null; });
+    if (b) b.left = leaveP;
+    return leaveP;
+  }
+  async function goAway(b, ask) {
+    if (!b) { await detach(); return { ok: true }; }
+    const c = b.c;
     let err = null;
-    b.p = farewell(b).catch((e) => { err = e; });
+    b.p = farewell(b, ask).catch((e) => { err = e; });
     if (await within(b.p, BYE_MS) && err) fail(err);
     closing = false;                               // (nobody was here, so it was closing the room)
     if (code && code !== c) return { ok: true };   // already in another room
-    store.del(RESUME_KEY);
+    forget(c);
     await detach();
     return { ok: true };
   }
 
-  async function farewell(b) {
-    const name = cleanName((room.seats[mySeat()] || {}).name);
+  async function farewell(b, ask) {
+    const name = cleanName(((room && room.seats[mySeat()]) || ask || {}).name);
     let hand = null;
     stopTimers();                                                // now, not after a wait: this page may be in another room by then
     if (actingHost) {
@@ -1503,6 +1535,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
       clearTimeout(botTimer); botTimer = null;
       for (const p of saves) await p.catch(() => {});            // a save still on its way must land before the new host reads
     }
+    if (ask) await ask.p.catch(() => {});                      // the goodbye must come after the ask, not before it
     await within(beatP, 1000);                                 // a beat after the goodbye would leave a "present" note
     for (let i = 0; !b.off; i++) {
       try { await F.runTransaction(db, (tx) => sayBye(tx, b, hand, name)); return; }
@@ -1523,10 +1556,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   }
   /** Going (back) into room c: a goodbye still being tried there stops. true = this page said goodbye to c before. */
   async function stopBye(c) {
-    const b = bye;
-    if (!b || b.c !== c) return false;
-    if (leaveP) await leaveP;
-    b.off = true; bye = null;
+    const k = byeKey(c), b = byes.get(k);
+    if (!b) return false;
+    if (b.left) await b.left;
+    b.off = true; if (byes.get(k) === b) byes.delete(k);
     await within(b.p, BYE_MS);
     return true;
   }
@@ -1553,7 +1586,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     } catch (e) { closing = false; return fail(e); }
     closing = false;
     if (code && code !== c) return { ok: true };
-    store.del(RESUME_KEY);
+    forget(c);
     await detach();
     return { ok: true };
   }
@@ -1587,6 +1620,8 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (globalThis.document) document.removeEventListener("visibilitychange", onVisible);
   }
   async function detach() {
+    if (endAsk) endAsk();
+    asked = null;
     for (const u of subs) { try { u(); } catch (e) {} }
     subs = []; memberSubs = false;
     stopPresence(); stopReplay();

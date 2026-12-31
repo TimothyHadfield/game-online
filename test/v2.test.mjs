@@ -41,9 +41,10 @@ async function table({ seats = ["human", "empty", "computer", "computer"], host 
   const sdk = makeSdk(clock); sdk.rulesCheckUpdatedAt = true;
   const load = async (f) => (await import(pathToFileURL(f).href + "?" + Math.random())).createOnline;
   const copy = { host: await load(host), guest: await load(guest) };
-  const mk = (name) => {
-    const createOnline = copy[name];
-    const o = createOnline({ game, gameId: "count", sdk, appName: name, botDelayMs: 500 });
+  // uid: the same player again, in a second object of the same page
+  const mk = (name, uid) => {
+    const createOnline = copy[name], app = { getApps: () => [], initializeApp: (c, n) => ({ name: n, auth: { currentUser: { uid } } }) };
+    const o = createOnline({ game, gameId: "count", sdk: uid ? Object.assign({}, sdk, { app }) : sdk, appName: name, botDelayMs: 500 });
     const c = { o, snap: null, seen: [], errors: [], said: [] };
     o.on("change", (s) => { c.snap = s; c.said.push(s.status); if (s.pub) c.seen.push(s.pub.total + "@" + (s.toAct || []).join(",")); });
     o.on("error", (m) => c.errors.push(m));
@@ -64,7 +65,7 @@ async function table({ seats = ["human", "empty", "computer", "computer"], host 
   const presWrites = () => sdk.tag.presence ? sdk.tag.presence.writes : 0;
   const act = (c, a) => drive(c.o.act(a));
   const done = async () => { for (const c of [H, G]) await drive(c.o._detach()); clock.uninstall(); };
-  return { clock, sdk, H, G, act, drive, roomWrites, presWrites, done, code: made.code };
+  return { clock, sdk, H, G, act, drive, roomWrites, presWrites, done, again: mk, code: made.code };
 }
 
 console.log("v2: about one room write per turn");
@@ -755,12 +756,12 @@ await check("a closed room's code goes to strangers: the old guest's page hears 
   assert.deepEqual(got, ["closed", "42", [], null, true, 1]);
 }));
 await check("the room closes, or the player leaves, while a join waits for the host: the join ends, nothing hangs", async () => {
-  for (const how of ["closes", "leaves"]) {
+  for (const how of ["closes", "leaves", "ends inside"]) {
     const T = await table({ seats: ["human", "empty"], start: false, join: false }), { H, G, clock, sdk, drive } = T, uid = H.o.uid;
     sdk.refuse = (u, ops) => (u === uid && ops.some((o) => o.kind === "room" && o.type === "update") ? "unavailable" : null);
     let end = null; G.o.joinRoom(T.code, "Gus").then((r) => { end = r; });
     await clock.wait(2000);
-    if (how === "closes") await drive(H.o.close()); else await drive(G.o.leave());
+    if (how === "closes") await drive(H.o.close()); else if (how === "leaves") await drive(G.o.leave()); else await G.o._detach();
     await clock.wait(25000); const code = G.o.code; await T.done();
     assert.deepEqual([how, end && end.ok, code], [how, false, null]);
   }
@@ -814,6 +815,83 @@ await check("skipBot: asked per seat and per step; the same in a local game", as
   L.start(); await T.clock.wait(20000);
   const local = L.state.by; L.close(); await T.done();
   assert.deepEqual([online, local], [[3, 3], [2, 2]]);
+});
+
+// ---- the goodbye belongs to the page, not to one createOnline() (critic, 2026-12-31): Bank and Battleship make a new one
+await check("leaving with no answer, then back in through a new createOnline(): the old goodbye never puts them out again", async () => {
+  for (const wait of [500, 2500, 6000, 9500, 14000]) for (const start of [true, false]) {
+    const T = await table({ seats: ["human", "empty"], start }), { H, G, sdk, clock, drive, code } = T, uid = G.o.uid;
+    sdk.hang = (u) => u === uid;
+    await drive(G.o.leave(), 20000); await clock.wait(wait); sdk.answer();
+    const G2 = T.again("guest", uid), r = await drive(G2.o.joinRoom(code, "Gus"));
+    const n = G2.said.length; await clock.wait(40000);
+    const got = [r.ok, H.snap.seats[1].kind, H.snap.seats[1].name, G2.snap.mySeat, G2.said.slice(n).filter((s) => s === "left" || s === "closed").length];
+    await drive(G2.o._detach()); await T.done();
+    assert.deepEqual([wait, start, ...got], [wait, start, true, "human", "Gus", 1, 0]);
+  }
+});
+
+await check("back in through a new createOnline() while the old one is still leaving, by code or by resume(): seated, and the room is remembered", async () => {
+  const kept = globalThis.localStorage, mem = new Map();
+  globalThis.localStorage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) };
+  try {
+    for (const how of ["code", "resume"]) {
+      const T = await table({ seats: ["human", "empty"], start: false }), { H, G, sdk, clock, drive, code } = T, uid = G.o.uid;
+      sdk.hang = (u) => u === uid;
+      G.o.leave(); await clock.wait(500); sdk.answer();
+      const G2 = T.again("guest", uid);
+      const r = await drive(how === "code" ? G2.o.joinRoom(code, "Gus") : G2.o.resume()); await clock.wait(30000);
+      const got = [H.snap.seats[1].kind, G2.snap && G2.snap.mySeat, how === "code" ? JSON.parse(mem.get("online.count") || "null") : null];   // (the host's page shares this storage)
+      const left = how === "resume" && r === false;   // the goodbye was first: then the player is out for good, nothing in between
+      await drive(G2.o._detach()); await T.done();
+      assert.deepEqual([how, ...got], [how, left ? "empty" : "human", left ? null : 1, how === "code" ? { code } : null]);
+    }
+  } finally { if (kept === undefined) delete globalThis.localStorage; else globalThis.localStorage = kept; }
+});
+
+await check("leaving room A with no answer, a visit to room B, back in A: A's goodbye is stopped too", async () => {
+  for (const wait of [500, 2200, 4000, 9500]) {
+    const T = await table({ seats: ["human", "empty"], start: false }), { H, G, sdk, clock, drive, code } = T, uid = G.o.uid;
+    sdk.hang = (u) => u === uid;
+    await drive(G.o.leave(), 20000); await clock.wait(wait); sdk.answer();
+    await drive(G.o.createRoom({ name: "Gus", seats: ["human", "computer"] })); await clock.wait(300); await drive(G.o.leave());
+    const r = await drive(G.o.joinRoom(code, "Gus")); await clock.wait(40000);
+    const got = [r.ok, H.snap.seats[1].kind, G.snap.mySeat]; await T.done();
+    assert.deepEqual([wait, ...got], [wait, true, "human", 1]);
+  }
+});
+
+await check("asked to join, left, asked again: the first ask ends at once and without a message, the second gets the seat", async () => {
+  for (const wait of [0, 300, 1000, 5000]) {
+    const T = await table({ seats: ["human", "empty"], start: false, join: false }), { H, G, clock, drive, code } = T;
+    await drive(H.o._detach());                                     // the host is away
+    let one = null; G.o.joinRoom(code, "Gus").then((r) => { one = r; }); await clock.wait(4000);
+    await drive(G.o.leave()); await clock.wait(wait); const early = one;
+    let two = null; G.o.joinRoom(code, "Gus").then((r) => { two = r; }); await clock.wait(8000);
+    await drive(H.o.joinRoom(code, "Hana")); await clock.wait(15000);
+    const got = [early, two && two.ok, H.snap.seats[1].kind, G.errors]; await T.done();
+    assert.deepEqual([wait, ...got], [wait, { ok: false, message: "", left: true }, true, "human", []]);
+  }
+});
+
+await check("a second tap on Join: both asks get the seat, no message (many games drop the room when a join says no)", async () => {
+  for (const wait of [0, 40, 120, 300, 2000]) {
+    const T = await table({ seats: ["human", "empty"], start: false, join: false }), { H, G, clock, code } = T;
+    const got = []; G.o.joinRoom(code, "Gus").then((r) => got.push(r.ok)); if (wait) await clock.wait(wait);
+    G.o.joinRoom(code, "Gus").then((r) => got.push(r.ok)); await clock.wait(25000);
+    const end = [got, H.snap.seats[1].kind, G.snap.mySeat, G.errors]; await T.done();
+    assert.deepEqual([wait, ...end], [wait, [true, true], "human", 1, []]);
+  }
+});
+
+await check("left while the ask to join was still on its way: not in the room, and no seat taken", async () => {
+  for (const wait of [30, 90, 150, 200]) {
+    const T = await table({ seats: ["human", "empty"], start: false, join: false }), { H, G, clock, drive, code } = T;
+    let one = null; G.o.joinRoom(code, "Gus").then((r) => { one = r; }); await clock.wait(wait);
+    await drive(G.o.leave()); await clock.wait(15000);
+    const got = [one && one.ok, G.o.code, H.snap.seats[1].kind, G.errors]; await T.done();
+    assert.deepEqual([wait, ...got], [wait, false, null, "empty", []]);
+  }
 });
 
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);
