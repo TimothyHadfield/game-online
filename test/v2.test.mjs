@@ -32,7 +32,8 @@ let pass = 0;
 const ok = (l) => { pass++; console.log("  PASS  " + l); };
 const fails = [];
 async function check(label, fn) {
-  try { await fn(); ok(label); } catch (e) { fails.push(label); console.log("  FAIL  " + label + "\n          -> " + e.message.split("\n").slice(0, process.env.FULL ? 40 : 1).join("\n")); }
+  if (process.env.ONLY && !label.includes(process.env.ONLY)) return;      // ONLY="part of the name", FULL=1 for the whole message
+  try { await fn(); ok(label); } catch (e) { fails.push(label); console.log("  FAIL  " + label + "\n          -> " + (process.env.FULL ? e.stack.split("\n").slice(0, 40).join("\n") : e.message.split("\n")[0])); }
 }
 
 // host / guest: another copy of online.js for that player (friends' phones update at different times)
@@ -40,12 +41,12 @@ async function table({ seats = ["human", "empty", "computer", "computer"], host 
   const clock = makeClock(); clock.install();
   const sdk = makeSdk(clock); sdk.rulesCheckUpdatedAt = true;
   const load = async (f) => (await import(pathToFileURL(f).href + "?" + Math.random())).createOnline;
-  const copy = { host: await load(host), guest: await load(guest) };
+  const copy = { host: await load(host), guest: await load(guest) }, all = [];
   // uid: the same player again, in a second object of the same page
   const mk = (name, uid) => {
     const createOnline = copy[name], app = { getApps: () => [], initializeApp: (c, n) => ({ name: n, auth: { currentUser: { uid } } }) };
     const o = createOnline({ game, gameId: "count", sdk: uid ? Object.assign({}, sdk, { app }) : sdk, appName: name, botDelayMs: 500 });
-    const c = { o, snap: null, seen: [], errors: [], said: [] };
+    const c = { o, snap: null, seen: [], errors: [], said: [] }; all.push(c);
     o.on("change", (s) => { c.snap = s; c.said.push(s.status); if (s.pub) c.seen.push(s.pub.total + "@" + (s.toAct || []).join(",")); });
     o.on("error", (m) => c.errors.push(m));
     return c;
@@ -64,7 +65,7 @@ async function table({ seats = ["human", "empty", "computer", "computer"], host 
   const roomWrites = () => sdk.tag.room ? sdk.tag.room.writes : 0;
   const presWrites = () => sdk.tag.presence ? sdk.tag.presence.writes : 0;
   const act = (c, a) => drive(c.o.act(a));
-  const done = async () => { for (const c of [H, G]) await drive(c.o._detach()); clock.uninstall(); };
+  const done = async () => { for (const c of all) await drive(c.o._detach()); clock.uninstall(); };
   return { clock, sdk, H, G, act, drive, roomWrites, presWrites, done, again: mk, code: made.code };
 }
 
@@ -713,7 +714,7 @@ await check("leave, then straight back in while the host is there: whatever the 
 });
 const withStorage = async (fn) => {
   const ls = {}, had = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: { getItem: (k) => ls[k] ?? null, setItem: (k, v) => { ls[k] = String(v); }, removeItem: (k) => { delete ls[k]; } } });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: { getItem: (k) => ls[k] ?? null, setItem: (k, v) => { ls[k] = String(v); }, removeItem: (k) => { delete ls[k]; }, get length() { return Object.keys(ls).length; }, key: (i) => Object.keys(ls)[i] ?? null } });
   try { return await fn(ls); } finally { if (had) Object.defineProperty(globalThis, "localStorage", had); else delete globalThis.localStorage; }
 };
 await check("a reload with no internet keeps the room for the next try; a room that is gone, or no longer ours, is forgotten", () => withStorage(async (ls) => {
@@ -892,6 +893,267 @@ await check("left while the ask to join was still on its way: not in the room, a
     const got = [one && one.ok, G.o.code, H.snap.seats[1].kind, G.errors]; await T.done();
     assert.deepEqual([wait, ...got], [wait, false, null, "empty", []]);
   }
+});
+
+// ---- 2026-12-31: the host's page goes away within HOLD_MS of a friend's moves and comes back. The server's table is older
+// than what the friend saw: the host's own copy brings the moves back, and without one the version jumps.
+const COPIES = (ls) => Object.keys(ls).filter((k) => k.startsWith("online.host."));
+const docOf = (T, end) => T.sdk.store.get([...T.sdk.store.keys()].find((k) => k.endsWith(end)));
+/** The page is gone at once (nothing is said or saved), and the same player opens it again. */
+const reload = async (T, c, who = "host", between = async () => {}) => {
+  const uid = c.o.uid; c.o._detach(); await T.clock.settle(); await between();
+  const n = T.again(who, uid); n.back = await T.drive(n.o.resume()); return n;
+};
+/** Gus has just played two moves that are only in his private note, not in the room. */
+const twoMoves = async (who = {}, seats = ["human", "empty"], game = count) => {
+  const T = await table({ seats, game, ...who }), { H, G, act, clock } = T;
+  await act(H, { add: 1 }); await act(H, { end: true });
+  await clock.run(() => G.snap.myTurn, 20000);
+  await act(G, { add: 2 }); await clock.wait(1500); await act(G, { add: 2 }); await clock.wait(1500);
+  assert.equal(G.snap.pub.total, 5); assert.ok(serverRoom(T).v < G.snap.v, "the room was written: the check proves nothing");
+  return T;
+};
+const both = (a, b) => [a, b].map((c) => c.snap && c.snap.pub && [c.snap.pub.total, c.snap.pub.turn, c.snap.toAct.join()].join("/")).join(" ");
+/** Both screens the same and steady for 5 s, within 15 s. Then the turn goes round once. */
+async function goesOn(T, H, G) {
+  const t0 = T.clock.now; let since = 0, last = "", ms = 0;
+  while (T.clock.now - t0 < 15000) { const b = both(H, G), [x, y] = b.split(" "); if (x !== y || b !== last) { last = x === y ? b : ""; since = T.clock.now; } else if (T.clock.now - since >= 5000) { ms = since - t0; break; } await T.clock.wait(100); }
+  const total = H.snap.pub.total;
+  if (!last || T.clock.now - t0 >= 15000) return { agree: false, both: both(H, G) };
+  for (const c of G.snap.myTurn ? [G, H] : [H, G]) {
+    if (!c.snap.pub.adds) await T.act(c, { add: 1 }); await T.clock.wait(1000);
+    await T.act(c, { end: true }); await T.clock.wait(3000);
+  }
+  return { agree: true, total, played: H.snap.pub.total - total > 0 && both(H, G).split(" ").every((x, i, a) => x === a[0]), ms };
+}
+for (const [tag, who] of mixes) if (!who.host) {
+  await check("the host's page reloads just after the friend's moves: both go on with the newest table, nothing lost" + tag, () => withStorage(async (ls) => {
+    for (const away of [0, 12000, 30000]) {
+      const T = await twoMoves(who), { G, clock } = T;
+      const H2 = await reload(T, T.H, "host", () => clock.wait(away)), r = await goesOn(T, H2, G), e = G.errors.concat(H2.errors);
+      await T.done();
+      assert.deepEqual([away, H2.back, r.agree, r.total, r.played, e], [away, true, true, 5, true, []]);
+      for (const k of Object.keys(ls)) delete ls[k];
+    }
+  }));
+  await check("the host is back without a usable copy (other storage, full, blocked, broken): both go on with the older table at once" + tag, async () => {
+    const broken = (f) => (ls) => { const k = COPIES(ls)[0]; assert.ok(k, "no copy to break"); ls[k] = f(ls[k]); };
+    const cases = {
+      cleared: (ls) => { for (const k of COPIES(ls)) delete ls[k]; },
+      "cut off": broken((s) => s.slice(0, -9)), "not a table": broken((s) => JSON.stringify(Object.assign(JSON.parse(s), { s: null }))),
+      "no version": broken((s) => JSON.stringify(Object.assign(JSON.parse(s), { ver: "x" }))), "no keys": broken((s) => JSON.stringify(Object.assign(JSON.parse(s), { keys: 3 }))),
+      "half a table": broken((s) => { const c = JSON.parse(s); delete c.s.secret; return JSON.stringify(c); }), "an older number": broken((s) => JSON.stringify(Object.assign(JSON.parse(s), { ver: 1 }))),
+      null: broken(() => "null"), full: null, blocked: null,
+    };
+    for (const [name, spoil] of Object.entries(cases)) await withStorage(async (ls) => {
+      const real = globalThis.localStorage, set = real.setItem;
+      if (name === "full") real.setItem = (k, v) => { if (k.startsWith("online.host.")) throw new Error("QuotaExceededError"); set(k, v); };
+      if (name === "blocked") { const no = (f) => (k, ...a) => { if (String(k).startsWith("online.host.")) throw new Error("SecurityError"); return f(k, ...a); }; for (const f of ["setItem", "getItem", "removeItem"]) real[f] = no(real[f]); }
+      const T = await twoMoves(who), { G } = T;
+      const H2 = await reload(T, T.H, "host", async () => { if (spoil) spoil(ls); }), r = await goesOn(T, H2, G), e = G.errors.concat(H2.errors);
+      await T.done();
+      assert.deepEqual([name, H2.back, r.agree, r.total, r.played, e], [name, true, true, 1, true, []]);
+    });
+  });
+}
+await check("storage gets full in the middle: the older copy doesn't bring back an older table over the friend's screen", () => withStorage(async () => {
+  const T = await table({ seats: ["human", "empty"] }), { H, G, act, clock } = T, real = globalThis.localStorage, set = real.setItem;
+  await act(H, { add: 1 }); await act(H, { end: true }); await clock.run(() => G.snap.myTurn, 20000);
+  await act(G, { add: 2 }); await clock.wait(1500);
+  real.setItem = () => { throw new Error("QuotaExceededError"); };
+  await act(G, { add: 2 }); await clock.wait(1500);
+  const H2 = await reload(T, H, "host", async () => { real.setItem = set; }), r = await goesOn(T, H2, G); await T.done();
+  assert.deepEqual([r.agree, r.total, r.played], [true, 1, true]);
+}));
+await check("a save that landed without its answer, one that never landed, and several of them: the copy still counts", () => withStorage(async (ls) => {
+  for (const how of ["landed", "lost", "first landed, second lost"]) {
+    const T = await table({ seats: ["human", "empty"] }), { H, G, act, clock, sdk } = T, uid = H.o.uid;
+    await act(H, { add: 2 }); await clock.wait(25000);                       // saved and answered
+    let n = 0;
+    sdk.refuse = (u, ops) => (u === uid && ops.some((o) => o.kind === "host") && (n++, how === "lost" || n > 1) ? "unavailable" : null); const two = how.startsWith("first");
+    if (two) sdk.hang = (u, ops) => u === uid && ops.some((o) => o.kind === "host");
+    H.o.act({ add: 2 }); await clock.wait(10);
+    H.o.act({ end: true }); await clock.wait(10);                           // its save is on the way
+    if (two) { G.o.leave(); await clock.wait(480); }                        // (his seat goes to a computer: a second save)
+    const mine = JSON.parse(ls[COPIES(ls)[0]]), v0 = mine.ver; assert.equal(mine.keys.length, two ? 3 : 2);
+    const H2 = await reload(T, H, "host", async () => { if (two) { ls["online.count"] = JSON.stringify({ code: T.code }); sdk.answer(); } await clock.wait(500); assert.equal(n, two ? 2 : 1); sdk.refuse = null; });
+    await clock.wait(8000);
+    const got = [how, two ? H2.seen[0].split("@")[0] : H2.snap.pub.total + "", H2.snap.v > v0, H2.snap.v < v0 + 100, two || G.snap.pub.total === 4]; await T.done();
+    assert.deepEqual(got, [how, "4", true, true, true]);
+    for (const k of Object.keys(ls)) delete ls[k];
+  }
+}));
+for (const [tag, who] of mixes) if (!who.host) await check("somebody else hosted in between, with the very same version numbers: the copy is thrown away, the newer play stays" + tag, () => withStorage(async (ls) => {
+  for (const seen of [true, false]) {                                        // did this device hear about the other host?
+    const T = await twoMoves(who), { H, G, act, clock, sdk } = T, uid = H.o.uid;
+    const key = COPIES(ls)[0], mine = ls[key], ver = JSON.parse(mine).ver; assert.ok(ver);
+    H.o._detach(); await clock.settle();
+    await act(G, { add: 1 });                                               // no answer: Gus takes over after 45 s and his move goes through
+    await clock.run(() => G.snap.isHost && G.snap.pub.total >= 2, 120000); assert.ok(G.snap.isHost, "no takeover");
+    await act(G, { end: true }); await clock.wait(25000);
+    const p = roomPath(T), total = G.snap.pub.total;
+    // the worst case: the server's version is one that the copy knows
+    const old = JSON.parse(mine), hs = sdk.store.get(p + "/host/state"); sdk.store.set(p + "/host/state", Object.assign({}, hs, { v: old.ver }));
+    if (seen) { const X = await reload(T, { o: { uid, _detach() {} } }); await clock.wait(3000); assert.equal(X.snap.isHost, false); assert.deepEqual([X.snap.pub.total, COPIES(ls).filter((k) => k.endsWith(uid))], [total, []]); X.o._detach(); }
+    else assert.equal(ls[key], mine);
+    G.o._detach(); await clock.settle();
+    sdk.store.set(p, Object.assign({}, sdk.store.get(p), { hostUid: uid }));  // the hosting is Hana's again
+    const H2 = T.again("host", uid); await T.drive(H2.o.resume()); await clock.wait(3000);
+    const got = [seen, H2.snap.isHost, H2.snap.pub.total, H2.snap.pub.turn]; await T.done();
+    assert.deepEqual(got, [seen, true, total, 0]);
+    for (const k of Object.keys(ls)) delete ls[k];
+  }
+}));
+await check("the same code again for a new room: a copy from the old one is never used, even with a key that fits", () => withStorage((ls) => always42(async () => {
+  const T = await twoMoves(), { H, G, clock, drive, sdk } = T, uid = H.o.uid, key = COPIES(ls)[0], old = ls[key];
+  H.o._detach(); G.o._detach(); await clock.settle();
+  for (const k of [...sdk.store.keys()]) if (k.includes("/rooms/")) sdk.store.delete(k);       // swept
+  const H2 = T.again("host", uid); await drive(H2.o.createRoom({ name: "Hana", seats: ["human", "empty"] })); await clock.wait(1000);
+  assert.equal(H2.o.code, "42"); assert.deepEqual(COPIES(ls), [], "the lobby of the new room drops the old copy");
+  const G2 = T.again("guest", G.o.uid); await drive(G2.o.joinRoom("42", "Gus")); await clock.wait(1000); await drive(H2.o.start()); await clock.wait(1000);
+  const H3 = await reload(T, H2, "host", async () => { ls[key] = JSON.stringify(Object.assign(JSON.parse(old), { keys: [docOf(T, "/host/state").k] })); });
+  await clock.wait(3000); const got = [H3.back, H3.snap.pub.total, G2.snap.pub.total]; await T.done();
+  assert.deepEqual(got, [true, 0, 0]);
+})));
+await check("two tabs of the host in one room: the second opens with the newest table, and a tab that fell behind never puts back older play", () => withStorage(async (ls) => {
+  const T = await twoMoves(), { H, G, act, clock, sdk } = T, uid = H.o.uid, key = COPIES(ls)[0];
+  const tab2 = T.again("host", uid); await T.drive(tab2.o.resume()); await clock.wait(3000);
+  const open = [tab2.snap.pub.total, G.snap.pub.total], from1 = ls[key];
+  H.o._detach(); await clock.settle();                                       // tab 1 is asleep from here on
+  await act(G, { add: 1 }); await act(G, { end: true }); await clock.wait(2000);
+  await act(tab2, { add: 2 }); await clock.wait(25000);
+  const total = tab2.snap.pub.total, server = docOf(T, "/host/state").s;
+  tab2.o._detach(); await clock.settle(); ls[key] = from1;                   // tab 1 was the last to write the copy
+  const again = T.again("host", uid); await T.drive(again.o.resume()); await clock.wait(3000);
+  const got = [open, total, JSON.parse(server).total, again.snap.pub.total, G.snap.pub.total]; await T.done();
+  assert.deepEqual(got, [[5, 5], 8, 8, 8, 8]);
+}));
+await check("the game is over: no copy stays; over but not saved when the page went away: both see the result", () => withStorage(async (ls) => {
+  const T = await table({ seats: ["human", "empty"] }); await playOut(T); await T.clock.wait(2000);
+  assert.deepEqual(COPIES(ls), []);
+  const H2 = await reload(T, T.H); await T.clock.wait(3000); const same = [H2.snap.status, H2.snap.pub.total === T.G.snap.pub.total, H2.snap.v === T.G.snap.v, COPIES(ls)]; await T.done();
+  assert.deepEqual(same, ["finished", true, true, []]);
+  const U = await table({ seats: ["human", "empty"] }), { H, G, clock, sdk } = U, uid = H.o.uid;
+  for (let i = 0; i < 200 && !(H.snap.pub.total >= 28 && H.snap.myTurn && H.snap.pub.adds < 3); i++) { for (const c of [H, G]) if (c.snap.myTurn && !(c === H && H.snap.pub.total >= 28)) await U.act(c, c.snap.pub.adds >= 2 ? { end: true } : { add: H.snap.pub.total === 29 ? 1 : 2 > 29 - H.snap.pub.total ? 1 : 2 }); await clock.wait(500); if (H.snap.status === "finished") break; }
+  assert.equal(H.snap.status, "playing");
+  sdk.refuse = (u, ops) => (u === uid && ops.some((o) => o.kind === "host") ? "unavailable" : null);
+  H.o.act({ add: 2 }); await clock.wait(200);
+  const H3 = await reload(U, H, "host", async () => { sdk.refuse = null; }); await clock.wait(5000);
+  const got = [H3.snap.status, G.snap.status, H3.snap.pub.total === G.snap.pub.total, H3.snap.pub.total >= 30, COPIES(ls)]; await U.done();
+  assert.deepEqual(got, ["finished", "finished", true, true, []]);
+}));
+await check("the copy goes when the host leaves, closes the room, or is no longer in it; an unanswered goodbye keeps it for coming back; old ones are swept", () => withStorage(async (ls) => {
+  const got = {};
+  for (const how of ["leave", "close", "closed by nobody", "no answer, then back"]) {
+    const T = await twoMoves(), { H, G, clock, drive, sdk } = T; const had = COPIES(ls).length;
+    if (how === "leave") await drive(H.o.leave());
+    if (how === "close") await drive(H.o.close());
+    if (how === "closed by nobody") { const uid = H.o.uid; H.o._detach(); await clock.settle(); sdk.store.delete(roomPath(T)); const H2 = T.again("host", uid); assert.equal(await drive(H2.o.resume()), false); }
+    if (how === "no answer, then back") { sdk.hang = (u) => u === H.o.uid && "dead"; await drive(H.o.leave()); sdk.hang = null; const r = await drive(H.o.joinRoom(T.code, "Hana")); await clock.wait(3000); assert.deepEqual([r.ok, H.snap.isHost, H.snap.pub.total, G.snap.pub.total], [true, true, 5, 5]); await drive(H.o.close()); }
+    await clock.wait(500); got[how] = [had, COPIES(ls).filter((k) => k.endsWith(H.o.uid)).length]; await T.done(); for (const k of Object.keys(ls)) delete ls[k];
+  }
+  ls["online.host.chess.77.x"] = JSON.stringify({ at: 1_800_000_000_000 - 3 * 864e5 }); ls["online.host.chess.78.x"] = JSON.stringify({ at: 1_800_000_000_000 - 864e5 }); ls["online.host.chess.79.x"] = "{"; ls["chess.stats"] = "{";
+  const S = await table({ seats: ["human", "empty"], join: false }); await S.clock.wait(1000); await S.done();
+  assert.deepEqual(COPIES(ls), ["online.host.chess.78.x"]); assert.equal(ls["chess.stats"], "{");
+  for (const h in got) assert.deepEqual([h, ...got[h]], [h, 1, 0]);
+}));
+await check("a move whose note is still there (or turns up again) is played once: after a reload, after a takeover, and by the same host", () => withStorage(async (ls) => {
+  for (const how of ["reload", "reload without a copy", "takeover", "same host"]) {
+    const T = await table({ seats: ["human", "empty", "computer"].slice(0, 2) }), { H, G, act, clock, sdk } = T, uid = H.o.uid;
+    await act(H, { add: 1 }); await act(H, { end: true }); await clock.run(() => G.snap.myTurn, 20000);
+    sdk.refuse = (u, ops) => (ops.some((o) => o.kind === "actions" && o.type === "delete") ? "unavailable" : null);   // the host can't take the note away
+    await act(G, { add: 2 }); await clock.wait(how === "reload" ? 1500 : 25000);      // (25 s: saved with the move in it)
+    assert.ok([...sdk.store.keys()].some((k) => k.includes("/actions/")), "the note is gone: the check proves nothing");
+    let A = H;
+    if (how === "same host") { await act(G, { add: 1 }); await clock.wait(3000); }
+    if (how.startsWith("reload")) A = await reload(T, H, "host", async () => { sdk.refuse = null; if (how !== "reload") for (const k of COPIES(ls)) delete ls[k]; });
+    if (how === "takeover") { H.o._detach(); sdk.refuse = null; const p = roomPath(T); sdk.store.set(p, Object.assign({}, sdk.store.get(p), { hostUid: G.o.uid })); sdk.notify([p]); A = G; }
+    await clock.wait(5000);
+    const got = [how, A.snap.isHost, A.snap.pub.total, G.snap.pub.total], left = [...sdk.store.keys()].filter((k) => k.includes("/actions/")).length; await T.done();
+    const want = how === "same host" ? 4 : 3; assert.deepEqual(got, [how, true, want, want]); if (how !== "same host") assert.equal(left, 0);
+    for (const k of Object.keys(ls)) delete ls[k];
+  }
+}));
+await check("a host who can't delete the notes for a whole game: none of them is ever played again", async () => {
+  const T = await table({ seats: ["human", "empty"] }), { H, G, act, clock, sdk } = T; let n = 0;
+  sdk.refuse = (u, ops) => (ops.some((o) => o.kind === "actions" && o.type === "delete") ? "unavailable" : null);
+  for (let i = 0; i < 12; i++) for (const c of [H, G]) { await clock.run(() => c.snap.myTurn, 30000); await act(c, { add: 1 }); n++; await clock.wait(3000); await act(c, { end: true }); await clock.wait(3000); }
+  const notes = [...sdk.store.keys()].filter((k) => k.includes("/actions/")).length, got = [H.snap.pub.total, G.snap.pub.total, H.errors, G.errors]; await T.done();
+  assert.equal(notes, 24); assert.deepEqual(got, [n, n, [], []]);
+});
+await check("moves the new host's table doesn't have yet are still played when their notes turn up", () => withStorage(async () => {
+  const T = await twoMoves(), { H, G, clock, sdk } = T, p = roomPath(T), uid = G.o.uid, TS = sdk.firestore.Timestamp;
+  H.o._detach(); await clock.settle();
+  [1, 2].forEach((n) => sdk.store.set(p + "/actions/lost" + n, { by: uid, seat: 1, a: { add: n }, at: TS.fromMillis(clock.now - 3000), expireAt: TS.fromMillis(clock.now + 1e6) }));
+  sdk.store.set(p, Object.assign({}, sdk.store.get(p), { hostUid: uid })); sdk.notify([p]); await clock.wait(4000);
+  const got = [G.snap.isHost, G.snap.pub.total]; await T.done();
+  assert.deepEqual(got, [true, 4]);
+}));
+await check("the version jumps by 1000 after a takeover: a third player's screen, replay and next moves go on", async () => {
+  const T = await table({ seats: ["human", "empty", "empty"], start: false }), { H, G, act, clock, drive, code } = T;
+  const C = T.again("guest", "carl"); await drive(C.o.joinRoom(code, "Carl")); await drive(H.o.start()); await clock.wait(1000);
+  await act(H, { add: 1 }); await act(H, { end: true }); await clock.run(() => G.snap.myTurn, 20000);
+  await act(G, { add: 1 }); await act(G, { end: true }); await clock.run(() => C.snap.myTurn, 20000);
+  await act(C, { add: 2 }); await clock.wait(1000); await act(C, { add: 2 }); await clock.wait(1000); const before = [C.snap.pub.total, serverRoom(T).v, C.snap.v];
+  H.o._detach(); await clock.settle(); const p = roomPath(T); T.sdk.store.set(p, Object.assign({}, T.sdk.store.get(p), { hostUid: G.o.uid })); T.sdk.notify([p]); await clock.wait(4000);
+  const after = [C.snap.pub.total, G.snap.pub.total, C.snap.myTurn, C.snap.v === G.snap.v];
+  await act(C, { add: 1 }); await act(C, { end: true }); await clock.wait(6000);
+  const n = C.seen.length; const end = [C.snap.pub.total, G.snap.pub.total, C.snap.pub.turn]; await T.done();
+  assert.ok(before[2] > before[1] + 1 && n); assert.deepEqual([before[0], after, end], [6, [2, 2, true, true], [3, 3, 0]]);
+});
+await check("a tap while the returning host's table loads: played on the newest table, or a quiet 'just changed'", () => withStorage(async () => {
+  const T = await table({ seats: ["human", "empty"] }), { H, G, act, clock } = T;
+  await act(H, { add: 1 }); await act(H, { add: 1 }); const uid = H.o.uid; H.o.act({ end: true }); T.sdk.refuse = (u, ops) => (ops.some((o) => o.kind === "host") ? "unavailable" : null);
+  await clock.wait(10); H.o._detach(); await clock.wait(200); T.sdk.refuse = null;
+  const H2 = T.again("host", uid); await T.drive(H2.o.resume()); let r = null;
+  await clock.run(() => H2.snap && H2.snap.myTurn, 1000); H2.o.act({ add: 1 }).then((x) => { r = x; }); await clock.wait(3000);
+  const got = [r && r.ok, r && !!r.stale, H2.errors, H2.snap.pub.total, G.snap.myTurn]; await T.done();
+  assert.deepEqual(got, [false, true, [], 2, true]);
+}));
+
+await check("keeping the copy costs nothing: the same game takes exactly the writes, deletes and reads it took before", () => withStorage(async () => {
+  const T = await table(), { H, G, act, clock, sdk } = T, start = sdk.totals();
+  for (let i = 0; i < 6; i++) for (const c of [H, G]) {
+    await clock.run(() => c.snap.myTurn || c.snap.status === "finished", 60000); if (c.snap.status === "finished") break;
+    await act(c, { add: 1 }); await clock.wait(3000); if (c.snap.myTurn) await act(c, { end: true });
+  }
+  await clock.wait(30000); const end = sdk.totals(), got = [H.snap.status, G.snap.pub.total]; for (const k in end) got.push(k, end[k] - start[k]); await T.done();
+  assert.equal(got.join(" "), "finished 30 writes 37 deletes 10 reads 86");      // measured with online.js ff38d24e
+}));
+
+// ---- 2026-12-31: a table that was just left
+await check("after leave() nothing of that room reaches the game any more, whatever still arrives; a new room talks at once", async () => {
+  for (const who of ["guest", "host"]) for (const how of ["answers", "dead", "refused"]) for (const next of [false, true]) {
+    const T = await table({ seats: ["human", "empty", "computer"] }), { H, G, clock, sdk, drive } = T, c = who === "host" ? H : G, d = who === "host" ? G : H;
+    await T.act(H, { add: 1 }); await T.act(H, { end: true }); await clock.run(() => G.snap.myTurn, 20000);
+    await T.act(G, { add: 1 }); await clock.wait(1000);                     // (so the host has a move that isn't in the room yet)
+    if (how === "refused") sdk.refuse = (u, ops) => (ops.some((o) => o.kind === "host") ? "unavailable" : null);
+    const late = []; c.o.on("change", (s) => { if (s.code === T.code) late.push(s.status); });
+    if (how === "dead") sdk.hang = (u) => u === c.o.uid && "dead";
+    let done = false; c.o.leave().then(() => { done = true; });
+    let two = null; if (next) { c.o.createRoom({ name: "Zed", seats: ["human", "computer"] }).then((r) => { two = r; }); }
+    // the other side plays on, and the server writes the room again and again
+    const p = roomPath(T); let early = false;
+    for (let i = 0; i < 34; i++) { const r = sdk.store.get(p); if (r) { sdk.store.set(p, Object.assign({}, r, { v: r.v + 1 })); sdk.notify([p]); } await clock.wait(100); if (!done && c.snap && c.snap.code !== T.code && c.snap.status === "lobby") early = true; }
+    if (next && how === "dead") sdk.answer && (sdk.hang = null);
+    await clock.wait(5000); const got = [who, how, next, late.filter((s) => s !== "closed" && s !== "left"), done, how === "refused" ? 0 : d.errors.length];   // (a host whose saves are refused says so) if (next && who === "guest" && how === "answers") assert.ok(early || done, "the new room waits for the old goodbye");
+    await T.done(); assert.deepEqual(got, [who, how, next, [], true, 0]);
+  }
+});
+await check("a new room made while the old goodbye still waits for an answer is heard before that goodbye ends", async () => {
+  const T = await table({ seats: ["human", "empty"] }), { G, clock, sdk, code } = T, uid = G.o.uid;
+  sdk.hang = (u, ops) => u === uid && ops.some((o) => o.path.includes("/" + code + "/")) && "dead";
+  let done = false; G.o.leave().then(() => { done = true; }); G.o.createRoom({ name: "Gus", seats: ["human", "computer"] });
+  let at = 0; const t0 = clock.now; G.o.on("change", (s) => { if (!at && s.status === "lobby" && s.code !== code) at = [clock.now - t0, done]; });
+  await clock.wait(6000); const got = [at && at[0] < 2500, at && at[1], done, G.snap.code !== code && G.snap.status]; await T.done();
+  assert.deepEqual(got, [true, false, true, "lobby"]);
+});
+await check("the stand-in server refuses what the real one refuses: a read after a write in a transaction, another player's hand, the full state", async () => {
+  const T = await table({ seats: ["human", "empty"] }), { G, sdk, drive, code } = T, F = sdk.firestore, db = { auth: { currentUser: { uid: G.o.uid } } }, R = ["games", "count", "rooms", code];
+  const say = (p) => drive(p.then(() => "ok", (e) => e.code || e.message));
+  const got = [await say(F.runTransaction(db, async (tx) => { tx.delete(F.doc(db, ...R, "presence", G.o.uid)); await tx.get(F.doc(db, ...R)); })),
+    await say(F.getDoc(F.doc(db, ...R, "hands", T.H.o.uid))), await say(F.getDoc(F.doc(db, ...R, "host", "state"))), await say(F.getDocs(F.collection(db, ...R, "actions"))), await say(F.getDoc(F.doc(db, ...R, "hands", G.o.uid)))];
+  await T.done(); assert.deepEqual(got, ["invalid-argument", "permission-denied", "permission-denied", "permission-denied", "ok"]);
 });
 
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);

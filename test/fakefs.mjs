@@ -114,10 +114,23 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
       return;
     }
     const room = store.get(roomPath(path));
+    const only = (keys) => { if (op.type !== "delete" && Object.keys(data).some((k) => data[k] !== undefined && !keys.includes(k))) throw deny(); };
+    if (kind === "hands") only(["json", "v", "pub", "toAct", "expireAt"]);
+    if (kind === "joins") only(["name", "leave", "at", "expireAt"]);
+    if (kind === "presence") only(["at", "expireAt"]);
+    if (kind === "actions") only(["by", "seat", "a", "at", "expireAt"]);
+    if (kind === "actions" && op.type === "delete" && (!room || room.hostUid !== uid)) throw deny();
     if (kind === "actions" && op.type !== "delete") {
-      if (!room || room.status !== "playing" || room.seatUids[data.seat] !== uid || !(room.toAct || []).includes(data.seat)) throw deny();
+      if (data.by !== uid || !room || room.status !== "playing" || room.seatUids[data.seat] !== uid || !(room.toAct || []).includes(data.seat)) throw deny();
     }
     if ((kind === "hands" || kind === "host") && (!room || room.hostUid !== uid)) throw deny();
+  }
+  /** Who may read what: a hand only its player, the full state and the list of moves only the host. */
+  function checkRead(uid, path, list) {
+    const kind = kindOf(list ? path + "/x" : path), room = store.get(roomPath(path)), host = !!room && room.hostUid === uid, id = path.split("/").pop();
+    if (kind === "hands" && (list || id !== uid)) throw deny();
+    if ((kind === "host" || kind === "actions") && !host) throw deny();
+    if (kind === "joins" && !host && (list || id !== uid)) throw deny();
   }
   const ruleReadsFor = (ops) => (ops.some((o) => ["hands", "host", "actions", "presence"].includes(o.kind) && o.type !== "delete") ? 1 : 0)
     + (ops.some((o) => o.kind === "room" && o.type === "update" && store.get(o.path) && store.get(o.path).hostUid !== o.uid) ? 1 : 0);
@@ -188,9 +201,10 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
     async updateDoc(ref, data) { valid(data); await commit(ref.db, [{ type: "update", path: ref.path, data }]); },
     async addDoc(col, data) { valid(data); const path = col.path + "/a" + (++autoId); await commit(col.db, [{ type: "set", path, data }]); return { path, id: path.split("/").pop(), type: "doc", db: col.db }; },
     async deleteDoc(ref) { await commit(ref.db, [{ type: "delete", path: ref.path }]); },
-    async getDoc(ref) { await sleep(LAT); B(uidOf(ref.db)).reads++; return docSnap(ref.path, store.get(ref.path), ref.db); },
+    async getDoc(ref) { await sleep(LAT); checkRead(uidOf(ref.db), ref.path); B(uidOf(ref.db)).reads++; return docSnap(ref.path, store.get(ref.path), ref.db); },
     async getDocs(q) {
       await sleep(LAT);
+      if (q.type !== "group") checkRead(uidOf(q.db), q.path, true);
       let docs;
       if (q.type === "group") {
         const f = (q.constraints || []).find((c) => c.field), lim = (q.constraints || []).find((c) => c.limit);
@@ -200,7 +214,7 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
       B(uidOf(q.db)).reads += Math.max(1, docs.length);
       return { docs, size: docs.length, forEach: (fn) => docs.forEach(fn) };
     },
-    onSnapshot(ref, next) {
+    onSnapshot(ref, next, err) {
       const uid = uidOf(ref.db);
       const L = { type: ref.type, path: ref.path, next, uid, db: ref.db };
       listeners.add(L);
@@ -208,6 +222,7 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
       if (["host", "actions", "presence"].includes(k)) B(uid).reads++;   // rules get() at listen time
       setTimeout(() => {
         if (!listeners.has(L)) return;
+        try { checkRead(uid, L.path, L.type !== "doc"); } catch (e) { listeners.delete(L); if (err) err(e); return; }
         if (L.type === "doc") { B(uid).reads++; T(k).reads++; next(docSnap(L.path, store.get(L.path), L.db)); }
         else { const s = querySnap(L.path, [...store.keys()].filter((p) => parent(p) === L.path), L.db); B(uid).reads += Math.max(1, s.size); T(k).reads += Math.max(1, s.size); next(s); }
       }, LAT);
@@ -230,7 +245,9 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
       for (let i = 0; ; i++) {
         const ops = [], read = new Map();
         const tx = {
-          async get(ref) { await sleep(LAT); B(uidOf(db)).reads++; read.set(ref.path, store.get(ref.path)); return docSnap(ref.path, store.get(ref.path), db); },
+          async get(ref) {
+            if (ops.length) throw Object.assign(new Error("Firestore transactions require all reads to be executed before all writes."), { code: "invalid-argument" });
+            await sleep(LAT); checkRead(uidOf(db), ref.path); B(uidOf(db)).reads++; read.set(ref.path, store.get(ref.path)); return docSnap(ref.path, store.get(ref.path), db); },
           update(ref, data) { ops.push({ type: "update", path: ref.path, data }); return tx; },
           set(ref, data) { valid(data); ops.push({ type: "set", path: ref.path, data }); return tx; },
           delete(ref) { ops.push({ type: "delete", path: ref.path }); return tx; },

@@ -125,6 +125,41 @@ if (want(17)) {
   ok("a goodbye still on its way when the player is back: the server refuses it, the seat stays");
 }
 
+// 18. The host's page goes away just after a friend's move and comes back (2026-12-31). A page's storage is a plain object here.
+if (want(18)) {
+  const ls = {};
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: { getItem: (k) => ls[k] ?? null, setItem: (k, v) => { ls[k] = String(v); }, removeItem: (k) => { delete ls[k]; }, get length() { return Object.keys(ls).length; }, key: (i) => Object.keys(ls)[i] ?? null } });
+  let { H, G, R, code } = await twoSeats("reload"); const gus = G.o.uid, hana = H.o.uid, card = (c, i = 0) => ({ card: c.snap.mine.hand[i] });
+  const again = async () => { await H.o._detach(); H = client("reload-host"); const j = await H.o.joinRoom(code, "Hana"); assert.equal(j.ok, true); assert.equal(H.o.uid, hana); };
+  const chosen = (c, yes) => !!c.snap && !!c.snap.pub && !!c.snap.pub.chosen && !!c.snap.pub.chosen[1] === yes;
+  const quiet = () => assert.deepEqual(G.errors.concat(H.errors), []);
+  // a. with the copy: his move is still there
+  await G.o.act(card(G)); await until(() => chosen(H, true) && chosen(G, true), "gus's pick"); await wait(500);
+  let room = await doc(R); const seen = G.snap.v; assert.ok(room.v < seen, "the room was written: this proves nothing");
+  let t0 = Date.now(); await again();
+  await until(() => H.snap.v > seen && G.snap.v === H.snap.v, "a. both on one table", 15000); const ms = Date.now() - t0;
+  assert.ok(chosen(H, true) && chosen(G, true), "a. the pick is gone"); assert.ok(H.snap.v < seen + 10);
+  await H.o.act(card(H)); await until(() => H.snap.pub.round === 1 && G.snap.pub.round === 1, "a. round 1 done"); quiet();
+  ok("the host's page is back after a friend's move: the move is still there, both go on (" + ms + " ms)");
+  // b. his note turns up again (the delete never reached the server): not played a second time
+  await until(() => G.snap.mine && G.snap.mine.picked == null && G.snap.myTurn, "gus's turn"); await wait(500);
+  const acts = (await doc(R + "/host/state")).acts; assert.equal(acts[gus].ids.length, 1);
+  const note = R + "/actions/" + acts[gus].ids[0];
+  await env.withSecurityRulesDisabled((ctx) => fsMod.setDoc(fsMod.doc(ctx.firestore(), note), { by: gus, seat: 1, a: card(G), at: fsMod.Timestamp.now(), expireAt: fsMod.Timestamp.fromMillis(Date.now() + 864e5) }));
+  await wait(2500); assert.equal(await doc(note), null, "b. the note is still there"); assert.ok(chosen(H, false) && chosen(G, false), "b. played twice"); quiet();
+  ok("a note that was played already turns up again: deleted, not played");
+  // c. without the copy: both go back to the server's table, nobody waits
+  await G.o.act(card(G)); await until(() => chosen(H, true) && chosen(G, true), "gus's second pick"); await wait(500);
+  const before = G.snap.v; assert.ok((await doc(R)).v < before);
+  await H.o._detach(); for (const k of Object.keys(ls)) if (k.startsWith("online.host.")) delete ls[k];
+  t0 = Date.now(); await again(); await until(() => chosen(G, false) && chosen(H, false) && G.snap.myTurn && G.snap.v === H.snap.v, "c. both on the older table", 15000);
+  const ms2 = Date.now() - t0; assert.ok(H.snap.v > before + 900);
+  await G.o.act(card(G)); await H.o.act(card(H)); await until(() => H.snap.pub.round === 2 && G.snap.pub.round === 2, "c. round 2 done"); quiet();
+  ok("the same without its own copy: both on the server's table, the pick is made again, both go on (" + ms2 + " ms)");
+  await G.o.leave(); await H.o.leave(); await wait(300);
+  assert.deepEqual(Object.keys(ls).filter((k) => k.startsWith("online.host.")), []);
+}
+
 // 10. AFK (Clocktower, Clue): an away player's turn waits the room's timeout,
 // then a computer plays the seat; the same phone gets it back when it returns.
 if (want(10)) {
