@@ -97,11 +97,22 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
   // ---- tiny model of firestore.rules (enough for online.js's own checks)
   const deny = () => Object.assign(new Error("Missing or insufficient permissions."), { code: "permission-denied" });
   const roomPath = (path) => path.split("/").slice(0, 4).join("/");
+  const ROOM_KEYS = ["gameId", "hostUid", "uids", "seats", "seatUids", "status", "options", "pubJson", "toAct", "v", "hv", "frames", "createdAt", "updatedAt", "expireAt"];
+  const soon = (d) => !!(d.expireAt && d.expireAt.toMillis) && d.expireAt.toMillis() > clock.now && d.expireAt.toMillis() < clock.now + 3 * 864e5;
+  function validRoom(d) {
+    if (Object.keys(d).some((k) => d[k] !== undefined && !ROOM_KEYS.includes(k)) || !soon(d)) return false;
+    return !(d.frames && d.frames.length > 200) && d.uids.length <= 12 && d.uids.includes(d.hostUid) && d.seats.length >= 1 && d.seats.length <= 12
+      && d.seatUids.length === d.seats.length && ["lobby", "playing", "finished"].includes(d.status) && Array.isArray(d.toAct);
+  }
   function checkWrite(uid, op) {
-    const { path, kind, data } = op;
+    const { path, kind, data } = op, past = store.get(path);
+    if (op.type === "delete" && past && past.expireAt && past.expireAt.toMillis() < clock.now) return;      // anyone may sweep what has expired
     if (kind === "room") {
-      const cur = store.get(path);
+      const cur = past;
+      if (op.type === "delete") { if (cur && cur.hostUid !== uid) throw deny(); return; }
       if (op.type === "set" && cur && cur.hostUid !== uid) throw deny();          // someone else's room code
+      if (op.type === "set" && !cur && !(data.hostUid === uid && data.uids.join() === uid && data.status === "lobby" && data.v === 0)) throw deny();
+      if (op.type === "set" || (cur && cur.hostUid === uid)) { if (!validRoom(op.type === "set" ? data : Object.assign({}, cur, data))) throw deny(); }
       if (op.type === "update" && cur && cur.hostUid !== uid) {
         // a takeover: only hostUid changes, host stale (presence + room update, if the rules check it)
         const pres = store.get(path + "/presence/" + cur.hostUid);
@@ -115,6 +126,11 @@ export function makeSdk(clock, { LAT = 60 } = {}) {
     }
     const room = store.get(roomPath(path));
     const only = (keys) => { if (op.type !== "delete" && Object.keys(data).some((k) => data[k] !== undefined && !keys.includes(k))) throw deny(); };
+    const mine = path.split("/").pop() === uid;
+    if (op.type !== "delete" && !soon(data)) throw deny();
+    if (kind === "presence" && op.type !== "delete" && (!mine || !room || !room.uids.includes(uid))) throw deny();
+    if (kind === "joins" && op.type !== "delete" && !mine) throw deny();
+    if ((kind === "presence" || kind === "joins") && op.type === "delete" && !mine && (!room || room.hostUid !== uid)) throw deny();
     if (kind === "hands") only(["json", "v", "pub", "toAct", "expireAt"]);
     if (kind === "joins") only(["name", "leave", "at", "expireAt"]);
     if (kind === "presence") only(["at", "expireAt"]);

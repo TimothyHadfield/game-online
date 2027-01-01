@@ -235,6 +235,10 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   const problem = (e) => { syncErr = typeof e === "string" ? e : humanError(e); if (!hushed()) ev.emit("change", snapshot()); };
   let hush = null;         // the code of the room leave() is leaving: no more pictures of it ("closed" and "left" are still said)
   const hushed = () => !!code && code === hush;
+  // Before a wait: const still = here(); after it still() says whether this page is in that same room, and not leaving it.
+  let visit = 0;           // goes up each time the page lets go of a room
+  const here = () => { const v = visit; return () => v === visit && !hushed(); };
+  const AWAY = { ok: true, left: true };   // act()'s answer when the player left meanwhile: nothing to show (games show the message of any "no")
   let skew = 0;            // server clock minus ours (ms), learned from our own heartbeat
   let beatSentAt = 0, lastBeat = 0, lastTick = 0;
   let backAt = 0;          // when this page last came back (visible again, or woke from sleep)
@@ -406,12 +410,14 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     holdT = setTimeout(async () => {
       holdT = null;
       if (actingHost || !room || !code || !(room.hv && room.hv[me] > myHandV)) return;
+      const still = here();
       try {
         const d = await F.getDoc(P.hand(me));
+        if (!still()) return;
         if (d.exists()) { const h = d.data(); try { mine = JSON.parse(h.json); } catch (e) { mine = null; } myHandV = Math.max(myHandV, h.v); }
         if (room && room.hv && room.hv[me] > myHandV) { problem("Your game didn't load from your friend's device. Check both connections."); holdCheck(); }
         else { syncErr = null; changed(); }
-      } catch (e) { problem(e); holdCheck(); }
+      } catch (e) { if (still()) { problem(e); holdCheck(); } }
     }, 6000);
   }
   // Hold the event until my private doc has caught up with the room version,
@@ -675,7 +681,9 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   // a dropped channel). If the server still lists us, quietly listen again.
   let relistens = 0;
   async function roomListenError(c, e) {
-    if (denied(e) && code === c && relistens < 3 && await stillMember()) {
+    const still = here(), member = denied(e) && code === c && relistens < 3 && await stillMember();
+    if (!still()) return;
+    if (member) {
       relistens++;
       setTimeout(() => {
         if (code !== c) return;
@@ -864,6 +872,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     if (!room || !myAuto()) return { ok: true };
     if (Date.now() - reclaimAt < 4000) return { ok: true };   // one ask at a time
     reclaimAt = Date.now();
+    const still = here();
     try {
       const i = mySeat();
       if (actingHost) {
@@ -877,7 +886,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
         await F.setDoc(P.join(me), { name: cleanName(ownName(room.seats[i])), leave: false, at: F.serverTimestamp(), expireAt: expireAt() });
       }
       return { ok: true };
-    } catch (e) { return fail(e); }
+    } catch (e) { return still() ? fail(e) : AWAY; }
   }
   /** After each room update: just came back and a computer has my seat → ask for it; watch taps while it does. */
   function autoChanged() {
@@ -957,8 +966,8 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     acts = (c ? c.acts : d.acts) || {};
     sentKeys = c ? c.keys : d.k ? [d.k] : [];
     ver = Math.max(ver, d.v || 0, c ? c.ver : 0);
-    if (c) return;
-    dropCopy(code);
+    if (!c) dropCopy(code);
+    // With a copy too: the browser writes it to the disk late, so after a crash it can be a few moves behind what a friend saw.
     if (room.status === "playing") ver += JUMP - 1;                 // (stepped() adds the one)
   }
   /** Copies of rooms nobody came back to. */
@@ -1239,7 +1248,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
               extra = { seats, seatUids: seats.map((s) => s.uid) };
               room = Object.assign({}, room, extra);
             }
-          } catch (e) { keepCopy(); /* illegal move: dropped, the game carries on */ }
+          } catch (e) { if (room.status === "playing") keepCopy(); /* illegal move: dropped, the game carries on */ }
         }
         await F.deleteDoc(d.ref).catch(() => {});
         if (run !== hostRun) return;
@@ -1515,9 +1524,13 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     const seat = mySeat();
     if (seat < 0) return fail(new Error("You don't have a seat."));
     if (!viewToAct().includes(seat)) return replay ? { ok: false, stale: true, message: STALE_MSG } : fail(new Error("Not your turn."));
+    const still = here();
     if (actingHost && !hostState) {                 // just took over, or just back: the table is still loading, and may be a newer one
+      const shown = () => { const w = view(); return w.pj + (w.mj != null ? w.mj : JSON.stringify(mine ?? null)); }, was = shown();
       await hostLoad;
-      if (!room || !viewToAct().includes(seat)) return { ok: false, stale: true, message: STALE_MSG };
+      if (!still()) return AWAY;
+      // Another table than the one that was tapped on: this very move may already be in it.
+      if (!room || shown() !== was || !viewToAct().includes(seat)) return { ok: false, stale: true, message: STALE_MSG };
     }
     if (actingHost) {
       if (!hostState) return { ok: false, stale: true, message: STALE_MSG };
@@ -1539,15 +1552,18 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     }
     try {
       await F.addDoc(P.actions(), { by: me, seat, a: clone(action), at: F.serverTimestamp(), expireAt: expireAt() });
+      if (!still()) return AWAY;
       pendingActAt = now(); lastActAt = Date.now();
       return { ok: true };
     } catch (e) {
+      if (!still()) return AWAY;
       // Our copy of the table was one update behind (it was no longer this
       // seat's turn, or a reload was still catching up). The rules refused the
       // move, which is right, but we are still in the room: say so gently
       // and don't raise the scary "not in this room" error.
-      if (denied(e) && await stillMember()) return { ok: false, stale: true, message: STALE_MSG };
-      return fail(e);
+      const member = denied(e) && await stillMember();
+      if (!still()) return AWAY;
+      return member ? { ok: false, stale: true, message: STALE_MSG } : fail(e);
     }
   }
 
@@ -1695,7 +1711,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
     subs = []; memberSubs = false;
     stopPresence(); stopReplay();
     stopHost(); stopTimers(); watchTaps(false);
-    room = null; mine = null; code = null; presence = {}; joinPending = false; askingHost = false; myHandV = -1;
+    visit++; room = null; mine = null; code = null; presence = {}; joinPending = false; askingHost = false; myHandV = -1;
     progress = null; shownV = -1; roomSeen = false; pendingActAt = 0; lastHandAt = 0; busySince = 0;
     syncErr = null; clearTimeout(retryTimer); retryTimer = null; clearTimeout(holdT); holdT = null;
     noTakeover = false; gone = false;

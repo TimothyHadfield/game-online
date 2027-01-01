@@ -37,9 +37,10 @@ async function check(label, fn) {
 }
 
 // host / guest: another copy of online.js for that player (friends' phones update at different times)
-async function table({ seats = ["human", "empty", "computer", "computer"], host = ONLINE, guest = ONLINE, start = true, join = true, game = count } = {}) {
+async function table({ seats = ["human", "empty", "computer", "computer"], host = ONLINE, guest = ONLINE, start = true, join = true, game = count, patch = null } = {}) {
   const clock = makeClock(); clock.install();
   const sdk = makeSdk(clock); sdk.rulesCheckUpdatedAt = true;
+  if (patch) patch(sdk.firestore, clock);          // (before anybody signs in: online.js copies the functions then)
   const load = async (f) => (await import(pathToFileURL(f).href + "?" + Math.random())).createOnline;
   const copy = { host: await load(host), guest: await load(guest) }, all = [];
   // uid: the same player again, in a second object of the same page
@@ -978,7 +979,7 @@ await check("a save that landed without its answer, one that never landed, and s
     const mine = JSON.parse(ls[COPIES(ls)[0]]), v0 = mine.ver; assert.equal(mine.keys.length, two ? 3 : 2);
     const H2 = await reload(T, H, "host", async () => { if (two) { ls["online.count"] = JSON.stringify({ code: T.code }); sdk.answer(); } await clock.wait(500); assert.equal(n, two ? 2 : 1); sdk.refuse = null; });
     await clock.wait(8000);
-    const got = [how, two ? H2.seen[0].split("@")[0] : H2.snap.pub.total + "", H2.snap.v > v0, H2.snap.v < v0 + 100, two || G.snap.pub.total === 4]; await T.done();
+    const got = [how, two ? H2.seen[0].split("@")[0] : H2.snap.pub.total + "", H2.snap.v > v0, H2.snap.v >= v0 + 1000, two || G.snap.pub.total === 4]; await T.done();
     assert.deepEqual(got, [how, "4", true, true, true]);
     for (const k of Object.keys(ls)) delete ls[k];
   }
@@ -1111,6 +1112,73 @@ await check("a tap while the returning host's table loads: played on the newest 
   assert.deepEqual(got, [false, true, [], 2, true]);
 }));
 
+// ---- 2026-12-31, after the critic
+/** host/state answers after slow.ms; anything else as usual. */
+const slowTable = (slow) => (fs) => { const g = fs.getDoc; fs.getDoc = async (r) => { if (slow.ms && r.path.endsWith("/host/state")) await new Promise((x) => setTimeout(x, slow.ms)); return g(r); }; };
+await check("the newest copy never reached the disk: an older one with a key that still fits doesn't leave the two waiting", () => withStorage(async (ls) => {
+  const T = await table({ seats: ["human", "empty"] }), { H, G, act, clock } = T;
+  await act(H, { add: 1 }); await act(H, { end: true }); await clock.run(() => G.snap.myTurn, 20000); await clock.wait(1000);
+  await act(G, { add: 2 }); await clock.wait(1000); const key = COPIES(ls)[0], old = ls[key];
+  await act(G, { add: 2 }); await clock.wait(1000); await act(G, { add: 1 }); await clock.wait(1000); const v = G.snap.v;
+  assert.ok(JSON.parse(old).ver < v - 1 && JSON.parse(ls[key]).keys.join() === JSON.parse(old).keys.join(), "the old copy isn't older, or its key is gone");
+  const H2 = await reload(T, H, "host", async () => { ls[key] = old; }), r = await goesOn(T, H2, G); await T.done();
+  assert.deepEqual([r.agree, r.total, r.played], [true, 3, true]);
+}));
+await check("the host taps the same move again on the older table while the newest loads: played once, a quiet 'just changed'", () => withStorage(async (ls) => {
+  for (const what of ["on the table", "in my hand only"]) for (const ms of [0, 1500]) {
+    // "in my hand only": nothing on the table shows the move, as with a card drawn or chosen in secret
+    const game = what === "on the table" ? count : { ...count, publicView: (s) => ({ total: 0, turn: s.turn, adds: 0 }), privateView: (s, i) => ({ mine: s.secret[i] }) };
+    const slow = { ms: 0 }, T = await table({ seats: ["human", "empty"], game, patch: slowTable(slow) }), { H, act, clock } = T, uid = H.o.uid;
+    await act(H, { add: 2 }); await clock.wait(1000); slow.ms = ms; H.o._detach(); await clock.settle();
+    const H2 = T.again("host", uid); H2.o.resume(); await clock.run(() => H2.snap && H2.snap.pub && (what === "on the table" || H2.snap.mine), 5000);
+    assert.equal(what === "on the table" ? H2.snap.pub.total : H2.snap.mine.mine, 0, "the newest table was there at once: the check proves nothing");
+    let r = null; H2.o.act({ add: 2 }).then((x) => { r = x; }); await clock.wait(5000);
+    const s = JSON.parse(ls[COPIES(ls)[0]]).s, got = [what, ms, r && r.ok, r && !!r.stale, s.total, s.adds, H2.errors]; await T.done();
+    assert.deepEqual(got, [what, ms, false, true, 2, 1, []]);
+    for (const k of Object.keys(ls)) delete ls[k];
+  }
+}));
+await check("a tap while the table loads and nothing newer comes: it is played", () => withStorage(async () => {
+  const slow = { ms: 0 }, T = await table({ seats: ["human", "empty"], patch: slowTable(slow) }), { H, act, clock } = T, uid = H.o.uid;
+  await act(H, { add: 1 }); await clock.wait(25000); slow.ms = 1500; H.o._detach(); await clock.settle();
+  const H2 = T.again("host", uid); H2.o.resume(); await clock.run(() => H2.snap && H2.snap.pub && H2.snap.mine, 5000); await clock.wait(200);
+  let r = null; H2.o.act({ add: 2 }).then((x) => { r = x; }); await clock.wait(4000); const got = [r && r.ok, H2.snap.pub.total]; await T.done();
+  assert.deepEqual(got, [true, 3]);
+}));
+await check("the table of a room that was left arrives late: it never gets into the next room, nor does a tap made on it", () => withStorage(async () => {
+  for (const tap of [false, true]) {
+    const slow = { ms: 0 }, T = await table({ seats: ["human", "empty"], patch: slowTable(slow) }), { H, act, clock, drive, code } = T, uid = H.o.uid;
+    await act(H, { add: 2 }); await clock.wait(25000); slow.ms = 6000; H.o._detach(); await clock.settle();
+    const H2 = T.again("host", uid); await drive(H2.o.resume()); await clock.run(() => H2.snap && H2.snap.pub && H2.snap.mine, 3000); assert.equal(H2.snap.pub.total, 2);
+    let r = null; if (tap) H2.o.act({ add: 1 }).then((x) => { r = x; });
+    await H2.o._detach(); const two = await drive(H2.o.createRoom({ name: "Hana", seats: ["human", "computer"] })); await clock.wait(500); await drive(H2.o.start()); await clock.wait(500);
+    const v = H2.snap.v, before = H2.snap.pub.total; await clock.wait(8000);
+    const got = [tap, H2.o.code === two.code && two.code !== code, before, H2.snap.pub.total, H2.snap.v === v, tap ? r && !!r.left : false, H2.errors];
+    const next = await act(H2, { add: 1 }); got.push(next.ok, H2.snap.pub.total); await T.done();
+    assert.deepEqual(got, [tap, true, 0, 0, true, tap, [], true, 1]);
+  }
+}));
+await check("a second room after a game starts with nothing of the first: one key, no played moves", () => withStorage(async (ls) => {
+  const T = await twoMoves(), { H, drive, clock } = T, uid = H.o.uid; assert.ok(Object.keys(JSON.parse(ls[COPIES(ls)[0]]).acts).length);
+  await drive(H.o.close()); await drive(H.o.createRoom({ name: "Hana", seats: ["human", "computer"] })); await clock.wait(500); await drive(H.o.start()); await clock.wait(500);
+  const c = JSON.parse(ls[COPIES(ls).find((k) => k.endsWith(uid))]); await T.done(); assert.deepEqual([c.keys.length, c.acts], [1, {}]);
+}));
+await check("the room looks gone only because the server is out of reach: the copy stays, and the next try has the newest table", () => withStorage(async (ls) => {
+  let out = false;
+  const patch = (fs) => { const on = fs.onSnapshot; fs.onSnapshot = (r, n, e) => on(r, (d) => n(out && /\/rooms\/[^/]+$/.test(r.path) ? { id: d.id, ref: d.ref, exists: () => false, data: () => undefined, metadata: { fromCache: true, hasPendingWrites: false } } : d), e); };
+  const T = await table({ seats: ["human", "empty"], patch }), { H, G, act, clock, drive } = T, uid = H.o.uid;
+  await act(H, { add: 1 }); await act(H, { end: true }); await clock.run(() => G.snap.myTurn, 20000); await act(G, { add: 2 }); await clock.wait(1500);
+  const H2 = await reload(T, H, "host", async () => { out = true; }); await clock.wait(1000);
+  const kept = [H2.snap.status, COPIES(ls).filter((k) => k.endsWith(uid)).length]; out = false;
+  const r = await drive(H2.o.joinRoom(T.code, "Hana")); await clock.wait(3000); const got = [...kept, r.ok, H2.snap.pub.total, G.snap.pub.total]; await T.done();
+  assert.deepEqual(got, ["closed", 1, true, 3, 3]);
+}));
+await check("a move that was already played turns up again after the end: no copy of the finished game comes back", () => withStorage(async (ls) => {
+  const T = await table({ seats: ["human", "empty"] }), { H, G, clock, sdk } = T; await playOut(T); await clock.wait(2000); assert.deepEqual(COPIES(ls), []);
+  const p = roomPath(T) + "/actions/late", TS = sdk.firestore.Timestamp; sdk.store.set(p, { by: G.o.uid, seat: 1, a: { add: 1 }, at: TS.fromMillis(clock.now), expireAt: TS.fromMillis(clock.now + 1e6) }); sdk.notify([p]);
+  await clock.wait(2000); const got = [sdk.store.has(p), COPIES(ls), H.snap.status]; await T.done(); assert.deepEqual(got, [false, [], "finished"]);
+}));
+
 await check("keeping the copy costs nothing: the same game takes exactly the writes, deletes and reads it took before", () => withStorage(async () => {
   const T = await table(), { H, G, act, clock, sdk } = T, start = sdk.totals();
   for (let i = 0; i < 6; i++) for (const c of [H, G]) {
@@ -1147,6 +1215,69 @@ await check("a new room made while the old goodbye still waits for an answer is 
   let at = 0; const t0 = clock.now; G.o.on("change", (s) => { if (!at && s.status === "lobby" && s.code !== code) at = [clock.now - t0, done]; });
   await clock.wait(6000); const got = [at && at[0] < 2500, at && at[1], done, G.snap.code !== code && G.snap.status]; await T.done();
   assert.deepEqual(got, [true, false, true, "lobby"]);
+});
+/** Hold the friend's "is my hand newer" question; letGo() answers it: "fails" or with the hand. */
+const heldHand = () => {
+  const h = { on: false, fail: true, waiting: [], letGo() { h.on = false; for (const r of h.waiting.splice(0)) r(); } };
+  h.patch = (fs) => {
+    const g = fs.getDoc, s = fs.onSnapshot;
+    fs.getDoc = async (r) => { if (h.on && r.path.includes("/hands/")) { await new Promise((x) => h.waiting.push(x)); if (h.fail) throw Object.assign(new Error("client is offline"), { code: "unavailable" }); } return g(r); };
+    fs.onSnapshot = (r, n, e) => s(r, (d) => { if (!(h.on && r.path.includes("/hands/"))) n(d); }, e);
+  };
+  return h;
+};
+/** What is said once free() lets the answer go. (A new room's own lobby draws now and then: that isn't counted.) */
+const late = async (c, clock, free) => { const n = c.said.length, e = c.errors.length, p = c.snap && c.snap.problem; await free(); await clock.wait(8000); return [c.said.slice(n).filter((x) => x !== "lobby").length, c.errors.slice(e), (c.snap && c.snap.problem) === p]; };
+await check("a look at my hand that is answered after leave(): silent, also in the next room", async () => {
+  for (const fail of [true, false]) for (const next of [false, true, "the same one"]) {
+    const h = heldHand(), T = await table({ seats: ["human", "empty"], patch: h.patch }), { H, G, act, clock, sdk, drive } = T; h.fail = fail;
+    h.on = true; await act(H, { add: 1 }); await act(H, { end: true }); await clock.wait(500);
+    const p = roomPath(T), r0 = sdk.store.get(p); sdk.store.set(p, Object.assign({}, r0, { v: r0.v + 1, hv: { [G.o.uid]: r0.v + 1, [H.o.uid]: 1 } })); sdk.notify([p]);
+    await clock.wait(7000); assert.equal(h.waiting.length, 1, "nothing on its way: the check proves nothing");
+    await drive(G.o.leave()); const held = h.waiting.splice(0); h.on = false;
+    if (next === true) { await drive(G.o.createRoom({ name: "Gus", seats: ["human", "computer"] })); await clock.wait(3000); }
+    if (next === "the same one") { await drive(G.o.joinRoom(T.code, "Gus", {})); await clock.wait(9000); }
+    const quietly = async () => { for (const r of held) r(); }, got = [fail, next, ...(await late(G, clock, quietly)).slice(next === "the same one" ? 1 : 0)]; await T.done();
+    assert.deepEqual(got, next === "the same one" ? [fail, next, [], true] : [fail, next, 0, [], true]);
+  }
+});
+await check("a move that is answered after leave(): its promise ends, nothing is said, also in the next room", async () => {
+  for (const how of ["refused", "no connection", "saved"]) for (const next of [false, true]) {
+    const T = await table({ seats: ["human", "empty"] }), { H, G, act, clock, sdk, drive } = T, uid = G.o.uid;
+    await act(H, { add: 1 }); await act(H, { end: true }); await clock.run(() => G.snap.myTurn, 20000);
+    const mine = (u, ops) => u === uid && ops.some((o) => o.kind === "actions");
+    sdk.hang = mine; let r = null; G.o.act({ add: 1 }).then((x) => { r = x; }); await clock.wait(100); await drive(G.o.leave());
+    if (how !== "saved") sdk.refuse = (u, ops) => (mine(u, ops) ? (how === "refused" ? "permission-denied" : "unavailable") : null);
+    if (how === "saved") { const p = roomPath(T); sdk.store.set(p, Object.assign({}, sdk.store.get(p), { seatUids: [H.o.uid, uid], toAct: [1] })); }
+    if (next) { await drive(G.o.createRoom({ name: "Gus", seats: ["human", "computer"] })); await clock.wait(3000); }
+    const got = [how, next, ...await late(G, clock, async () => sdk.answer()), r]; await T.done();
+    assert.deepEqual(got, [how, next, 0, [], true, { ok: true, left: true }]);
+  }
+});
+await check("leave() while the kit asks for the seat back, or asks why the room is refused: silent too", async () => {
+  for (const how of ["seat", "room"]) for (const next of [false, true]) {
+    let broken = null, held = [], hold = false;
+    const patch = (fs) => { const on = fs.onSnapshot, g = fs.getDoc; fs.onSnapshot = (r, n, e) => { if (/\/rooms\/[^/]+$/.test(r.path)) broken = e; return on(r, n, e); }; fs.getDoc = async (r) => { if (hold) { await new Promise((x) => held.push(x)); throw Object.assign(new Error("client is offline"), { code: "unavailable" }); } return g(r); }; };
+    const T = await table({ seats: ["human", "empty"], patch }), { H, G, act, clock, sdk, drive } = T, uid = G.o.uid;
+    await act(H, { add: 1 });
+    if (how === "seat") { await drive(H.o.setSeat(1, "computer")); await clock.wait(1000); const asks = (u, ops) => u === uid && ops.some((o) => o.kind === "joins" && o.data && o.data.leave === false); sdk.hang = asks; sdk.refuse = (u, ops) => (asks(u, ops) ? "unavailable" : null); G.o.reclaim(); }
+    else { hold = true; broken(Object.assign(new Error("no"), { code: "permission-denied" })); }
+    await clock.wait(200); await drive(G.o.leave()); hold = false; if (how === "room") assert.equal(held.length, 1);
+    if (next) { await drive(G.o.createRoom({ name: "Gus", seats: ["human", "computer"] })); await clock.wait(3000); }
+    const got = [how, next, ...await late(G, clock, async () => { sdk.answer(); for (const r of held) r(); })]; await T.done();
+    assert.deepEqual(got, [how, next, 0, [], true]);
+  }
+});
+await check("the stand-in server refuses a wrong room, a wrong note and a wrong delete, as the real one does", async () => {
+  const T = await table({ seats: ["human", "empty"] }), { H, G, sdk, drive, code, clock } = T, F = sdk.firestore, as = (c) => ({ auth: { currentUser: { uid: c.o.uid } } }), R = ["games", "count", "rooms", code];
+  const say = (p) => drive(p.then(() => "ok", (e) => e.code || e.message)), at = F.serverTimestamp(), ms = (n) => F.Timestamp.fromMillis(clock.now + n), good = { at, expireAt: ms(1e6) };
+  const no = [F.deleteDoc(F.doc(as(G), ...R)), F.updateDoc(F.doc(as(H), ...R), { extra: 1 }), F.updateDoc(F.doc(as(H), ...R), { expireAt: ms(4 * 864e5) }), F.updateDoc(F.doc(as(H), ...R), { uids: [G.o.uid] }), F.updateDoc(F.doc(as(H), ...R), { frames: Array(201).fill({}) }),
+    F.setDoc(F.doc(as(G), ...R, "presence", H.o.uid), good), F.setDoc(F.doc(as(G), ...R, "presence", G.o.uid), { at, expireAt: ms(-5) }), F.deleteDoc(F.doc(as(G), ...R, "presence", H.o.uid)), F.setDoc(F.doc(as(G), ...R, "joins", H.o.uid), { name: "x", leave: true, ...good }),
+    F.setDoc(F.doc(as(H), ...R, "host", "state"), { s: "{}", v: 1 }), F.setDoc(F.doc(as(G), "games", "count", "rooms", "77"), Object.assign({}, sdk.store.get(R.join("/")), { hostUid: G.o.uid }))];
+  const yes = [F.updateDoc(F.doc(as(H), ...R), { expireAt: ms(1e6) }), F.setDoc(F.doc(as(G), ...R, "presence", G.o.uid), good), F.deleteDoc(F.doc(as(G), ...R, "presence", G.o.uid))], got = [[], []];
+  for (const p of no) got[0].push(await say(p)); for (const p of yes) got[1].push(await say(p));
+  sdk.store.set("games/count/rooms/55", { hostUid: "x", expireAt: ms(-1) }); const swept = await say(F.deleteDoc(F.doc(as(G), "games", "count", "rooms", "55"))); await T.done();
+  assert.deepEqual([...got, swept], [no.map(() => "permission-denied"), yes.map(() => "ok"), "ok"]);
 });
 await check("the stand-in server refuses what the real one refuses: a read after a write in a transaction, another player's hand, the full state", async () => {
   const T = await table({ seats: ["human", "empty"] }), { G, sdk, drive, code } = T, F = sdk.firestore, db = { auth: { currentUser: { uid: G.o.uid } } }, R = ["games", "count", "rooms", code];

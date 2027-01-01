@@ -138,7 +138,7 @@ if (want(18)) {
   let room = await doc(R); const seen = G.snap.v; assert.ok(room.v < seen, "the room was written: this proves nothing");
   let t0 = Date.now(); await again();
   await until(() => H.snap.v > seen && G.snap.v === H.snap.v, "a. both on one table", 15000); const ms = Date.now() - t0;
-  assert.ok(chosen(H, true) && chosen(G, true), "a. the pick is gone"); assert.ok(H.snap.v < seen + 10);
+  assert.ok(chosen(H, true) && chosen(G, true), "a. the pick is gone"); assert.ok(H.snap.v >= seen + 1000, "a. no jump");   // (the pick shows that the copy was used)
   await H.o.act(card(H)); await until(() => H.snap.pub.round === 1 && G.snap.pub.round === 1, "a. round 1 done"); quiet();
   ok("the host's page is back after a friend's move: the move is still there, both go on (" + ms + " ms)");
   // b. his note turns up again (the delete never reached the server): not played a second time
