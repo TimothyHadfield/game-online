@@ -1125,13 +1125,14 @@ await check("the newest copy never reached the disk: an older one with a key tha
   assert.deepEqual([r.agree, r.total, r.played], [true, 3, true]);
 }));
 await check("the host taps the same move again on the older table while the newest loads: played once, a quiet 'just changed'", () => withStorage(async (ls) => {
-  for (const what of ["on the table", "in my hand only"]) for (const ms of [0, 1500]) {
+  for (const what of ["on the table", "on the table only", "in my hand only"]) for (const ms of [0, 1500]) {
     // "in my hand only": nothing on the table shows the move, as with a card drawn or chosen in secret
-    const game = what === "on the table" ? count : { ...count, publicView: (s) => ({ total: 0, turn: s.turn, adds: 0 }), privateView: (s, i) => ({ mine: s.secret[i] }) };
+    // "on the table only": my hand looks the same before and after the move
+    const game = what === "on the table" ? count : what === "on the table only" ? { ...count, privateView: () => ({ mine: 0 }) } : { ...count, publicView: (s) => ({ total: 0, turn: s.turn, adds: 0 }), privateView: (s, i) => ({ mine: s.secret[i] }) };
     const slow = { ms: 0 }, T = await table({ seats: ["human", "empty"], game, patch: slowTable(slow) }), { H, act, clock } = T, uid = H.o.uid;
     await act(H, { add: 2 }); await clock.wait(1000); slow.ms = ms; H.o._detach(); await clock.settle();
     const H2 = T.again("host", uid); H2.o.resume(); await clock.run(() => H2.snap && H2.snap.pub && (what === "on the table" || H2.snap.mine), 5000);
-    assert.equal(what === "on the table" ? H2.snap.pub.total : H2.snap.mine.mine, 0, "the newest table was there at once: the check proves nothing");
+    assert.equal(what !== "in my hand only" ? H2.snap.pub.total : H2.snap.mine.mine, 0, "the newest table was there at once: the check proves nothing");
     let r = null; H2.o.act({ add: 2 }).then((x) => { r = x; }); await clock.wait(5000);
     const s = JSON.parse(ls[COPIES(ls)[0]]).s, got = [what, ms, r && r.ok, r && !!r.stale, s.total, s.adds, H2.errors]; await T.done();
     assert.deepEqual(got, [what, ms, false, true, 2, 1, []]);
@@ -1252,6 +1253,18 @@ await check("a move that is answered after leave(): its promise ends, nothing is
     if (next) { await drive(G.o.createRoom({ name: "Gus", seats: ["human", "computer"] })); await clock.wait(3000); }
     const got = [how, next, ...await late(G, clock, async () => sdk.answer()), r]; await T.done();
     assert.deepEqual(got, [how, next, 0, [], true, { ok: true, left: true }]);
+  }
+});
+await check("a move that is answered while a goodbye without an answer is still under way: silent", async () => {
+  for (const code of ["permission-denied", "unavailable"]) {
+    const T = await table({ seats: ["human", "empty"] }), { H, G, act, clock, sdk } = T, uid = G.o.uid;
+    await act(H, { add: 1 }); await act(H, { end: true }); await clock.run(() => G.snap.myTurn, 20000);
+    const mine = (u, ops) => u === uid && ops.some((o) => o.kind === "actions"); let leaving = false, done = false, r = null;
+    sdk.hang = (u, ops) => mine(u, ops) || (leaving && u === uid && "dead"); G.o.act({ add: 1 }).then((x) => { r = x; }); await clock.wait(100);
+    leaving = true; G.o.leave().then(() => { done = true; }); await clock.wait(500); assert.equal(done, false, "the goodbye is over already: the check proves nothing");
+    sdk.refuse = (u, ops) => (mine(u, ops) ? code : null); const e = G.errors.length; sdk.answer(); await clock.wait(1000);
+    const got = [code, done, r, G.errors.slice(e)]; await clock.wait(8000); got.push(done); await T.done();
+    assert.deepEqual(got, [code, false, { ok: true, left: true }, [], true]);
   }
 });
 await check("leave() while the kit asks for the seat back, or asks why the room is refused: silent too", async () => {
