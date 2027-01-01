@@ -130,7 +130,7 @@ if (want(18)) {
   const ls = {};
   Object.defineProperty(globalThis, "localStorage", { configurable: true, writable: true, value: { getItem: (k) => ls[k] ?? null, setItem: (k, v) => { ls[k] = String(v); }, removeItem: (k) => { delete ls[k]; }, get length() { return Object.keys(ls).length; }, key: (i) => Object.keys(ls)[i] ?? null } });
   let { H, G, R, code } = await twoSeats("reload"); const gus = G.o.uid, hana = H.o.uid, card = (c, i = 0) => ({ card: c.snap.mine.hand[i] });
-  const again = async () => { await H.o._detach(); H = client("reload-host"); const j = await H.o.joinRoom(code, "Hana"); assert.equal(j.ok, true); assert.equal(H.o.uid, hana); };
+  const again = async () => { await H.o._detach(); H = client("reload-host"); const j = await H.o.joinRoom(code, "Hana"); assert.equal(j.ok, true); assert.equal(H.o.uid, hana); await until(() => H.snap && H.snap.pub, "hana's first picture"); };
   const chosen = (c, yes) => !!c.snap && !!c.snap.pub && !!c.snap.pub.chosen && !!c.snap.pub.chosen[1] === yes;
   const quiet = () => assert.deepEqual(G.errors.concat(H.errors), []);
   // a. with the copy: his move is still there

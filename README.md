@@ -153,9 +153,11 @@ table with the old hand.
 | Hidden info | `hands/{uid}` — only that uid can read it (rules-tested). The host's browser holds the full state (no free server can avoid that; accepted, same as Cribbage). |
 | Presence | Heartbeat while the tab is visible: the host every 15 s **only while the table waits on the host** (lobby, its own turn, a computer's turn), otherwise every 60 s; players every 60 s. A room write counts as a host beat, a sent move as a player's beat. Friends listen only to the host's presence doc (not the whole collection). A player is "offline" after 130 s, the host after 40 s. |
 | Away on your turn | If the table waits on a player who is **offline** for the turn timeout (default **60 s**, room option `turnTimeoutSec`, `0` = never), the host's browser lets a computer play that seat (`seats[i].auto`). The seat stays theirs: when their phone comes back (reload, rejoin, screen on, or any tap) it's handed back. Players who are online are never hurried. |
-| Host leaves | `leave()` hands hosting to another online player, in the middle and after the end, so the others keep the result on screen. With nobody else online it deletes the room; a page still showing a finished game keeps it as it was. If the host just vanishes, the lowest online seat takes over once the table waits on the host (≥10 s) and the host has shown no sign for 40 s (beat, room write or answer); the rules check both the presence doc and the room's `updatedAt` are over 40 s old. Measured 43 s on the emulator. One missed beat does not trigger it. The new host reloads the full state (3 tries) and carries on; moves batched but not yet saved by the old host are lost (at most ~20 s of play). |
+| Host leaves | `leave()` hands hosting to another online player, in the middle and after the end, so the others keep the result on screen. With nobody else online it deletes the room; a page still showing a finished game keeps it as it was. If the host just vanishes, the lowest online seat takes over once the table waits on the host (≥10 s) and the host has shown no sign for 40 s (beat, room write or answer); the rules check both the presence doc and the room's `updatedAt` are over 40 s old. Measured 43 s on the emulator. One missed beat does not trigger it. The new host reloads the full state (3 tries) and carries on; moves batched but not yet saved by the old host are lost (at most ~20 s of play), and the version jumps by 1000 so nobody waits for them. |
+| Host's own copy | After every step the host writes `localStorage["online.host.<gameId>.<code>.<uid>"]` = `{ at, made, ver, keys, acts, s }`. Each save of `host/state` carries a random key `k`; the copy lists the last confirmed key and all sent since. It is used only if the server's `k` is in that list, `made` is the room's `createdAt`, and the game can read `s`. Version numbers can't decide that: two hosts can both write version 8. Dropped when the game ends, on leaving, when somebody else hosts, or after 2 days. Full or blocked storage: no copy, then the jump. |
+| A move only once | `acts` (in `host/state` and in the copy) = per player the time of the newest played move and the last 20 move ids. A move note that is known, or more than 5 s older than the newest, is deleted and not played. |
 | Leaving with no answer | `leave()` / `close()` never take more than about 3 s. The goodbye then goes on by itself while the page is open (every 10 s, 5 minutes); after that the "away" rules above take over. Going back into the room cancels it, also through a new `createOnline()` on the same page. |
-| Reload | `resume()` reattaches (anonymous login persists in the browser). False with no internet, but the room is kept for the next try. |
+| Reload | `resume()` reattaches (anonymous login persists in the browser). False with no internet, but the room is kept for the next try. A host goes on from its own copy (above). |
 | Cleanup | `close()` deletes everything. Abandoned rooms: every doc has `expireAt` (2 days ahead, refreshed on each write; rules refuse more than 3). Firestore TTL needs billing, so instead **the rules let anyone list and delete only expired docs**, and `createRoom` sweeps up to 25 expired docs per collection (at most once per 6 h per browser). |
 
 ## 5. Free-tier budget (whole project, all 13 games share it)
@@ -205,6 +207,20 @@ Keep games under it:
 - The security rules are tested once, here (`cd test && npm test`). Games don't redo it.
 
 ## Changelog
+
+- **2026-12-31 (host reload) — the host's page can reload at any moment, and a room you left is silent. Stamp 8571b88c. Re-copy `online.js`.**
+  The host holds a friend's moves for up to 20 s before the room is written. If its page went away in that time, it came
+  back to an older table: the moves were lost, and as the version numbers were lower than what the friend had seen, both
+  waited for each other for about 45 s. Now:
+  (1) the host keeps its table on its own device at every step and goes on from it after a reload, unless somebody else
+  (another host, another tab) has saved since; (2) without a usable copy, and after any change of host, the version jumps by
+  1000, so both screens go on with the server's table at once (the moves since the last save are then lost, as before);
+  (3) every move that was played is remembered with the table, so a note that couldn't be deleted is never played twice;
+  (4) after `leave()` no more pictures of that room reach `change` (only "closed" / "left"); a game's own "leaving" mark
+  does no harm and isn't needed any more. **`snap.v` can now jump: compare it with `===`, never expect +1.**
+  No API, rules or wording change; no extra reads or writes (the same game costs exactly the same). Works with older copies
+  in one room: the host's phone needs the new one for (1)-(3). `host/state` carries two more fields, `k` and `acts`.
+  v2.test.mjs: 21 new checks, 17 fail on ff38d24e; online.test.mjs part 18 is the same on the real rules.
 
 - **2026-12-31 (late) — a goodbye belongs to the page, and a join you left ends quietly. Stamp ff38d24e. Re-copy `online.js`.**
   Going back into a room now also stops the goodbye when the game made a **new** `createOnline()` in between (Bank and
