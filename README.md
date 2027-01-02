@@ -208,6 +208,13 @@ Keep games under it:
 
 ## Changelog
 
+- **2027-01-01 (taps) — a tap is never lost because the room said something under the finger. Re-copy `online.js`.**
+  Games redraw on every event; news between press and release took the button away, so no click came (Start, Join, any
+  button). While something tappable is held down, events wait and are then told in the same order, none left out: right
+  after the click, 400 ms after a release without one, or after 3 s. `act()` and `start()` let go first, so a player's own
+  move shows at once. A picture that waited is dropped once the page is leaving that room. The open-rooms list waits too.
+  Games change nothing. Tests: `press.browsers.mjs` (20 of 20 taps lost on e980ca45, 0 now), one in `v2.test.mjs`.
+
 - **2026-12-31 (host reload) — the host's page can reload at any moment, and a room you left is silent. Stamp e980ca45. Re-copy `online.js`.**
   The host holds a friend's moves for up to 20 s before the room is written. If its page went away in that time, it came
   back to an older table: the moves were lost, and as the version numbers were lower than what the friend had seen, both

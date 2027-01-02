@@ -1300,5 +1300,23 @@ await check("the stand-in server refuses what the real one refuses: a read after
   await T.done(); assert.deepEqual(got, ["invalid-argument", "permission-denied", "permission-denied", "permission-denied", "ok"]);
 });
 
+// 2027-01-01: while a button is held down the room's news waits (press.browsers.mjs looks at the taps themselves)
+await check("held down on Leave: the news that waited never brings the left table back", async () => {
+  const on = {}, had = ["window", "document"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]), none = () => {};
+  const set = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });
+  set("window", { addEventListener(t, f) { (on[t] = on[t] || []).push(f); } });
+  set("document", { visibilityState: "visible", addEventListener: none, removeEventListener: none, querySelector: () => null, getElementById: () => null });
+  const fire = (t) => { for (const f of on[t] || []) f({ isPrimary: true, button: 0, target: { closest: (q) => (/^button/.test(q) ? {} : null) } }); };
+  try {
+    const T = await table({ seats: ["human", "empty"] }), { H, G, clock } = T;
+    await T.drive(H.o.act({ add: 1 }));
+    const n = G.seen.length; fire("pointerdown"); await T.drive(H.o.act({ end: true })); await clock.wait(1000);
+    assert.equal(G.seen.length, n, "the friend's screen stands still under the finger");
+    fire("pointerup"); fire("click"); await T.drive(G.o.leave()); await clock.run(() => false, 5000);
+    assert.equal(G.seen.length, n, "no picture of the table after Leave");
+    await T.done();
+  } finally { for (const [k, d] of had) { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; } }
+});
+
 console.log(`\nv2: ${pass} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);

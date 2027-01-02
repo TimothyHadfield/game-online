@@ -91,11 +91,39 @@ const NAME_MAX = 20;
 const STALE_MSG = "The table just changed. Check it and try again.";
 
 // ------------------------------------------------------------ tiny helpers
-function emitter() {
-  const fns = {};
+// A browser makes a click only when press and release land on the same button. Games redraw on every event, so news that
+// lands between the two would take the button away and the tap would do nothing (a dead Start button, 2027-01-01). While
+// something that can be tapped is held down, events wait; they are told in the same order, none left out, right after the
+// click, 400 ms after a release without one, or after 3 s. The player's own move (act) never waits. No page = no waiting.
+const press = { down: false, timer: 0, told: new Set() };
+function letGo() {
+  if (!press.down) return;
+  clearTimeout(press.timer); press.down = false;
+  for (const f of [...press.told]) f();
+}
+const letGoIn = (ms) => { clearTimeout(press.timer); press.timer = setTimeout(letGo, ms); };
+const tappable = (t) => {
+  if (!t || !t.closest) return false;
+  if (t.closest("input, textarea, [contenteditable]")) return !!t.closest('[type="button"], [type="submit"], [type="checkbox"], [type="radio"]');
+  return !!t.closest('button, a, label, summary, [role="button"], [onclick]') || getComputedStyle(t).cursor === "pointer";
+};
+if (typeof window !== "undefined" && typeof document !== "undefined" && window.addEventListener) {
+  window.addEventListener("pointerdown", (e) => { if (e.isPrimary && !e.button && tappable(e.target)) { press.down = true; letGoIn(3000); } }, true);
+  window.addEventListener("pointerup", () => { if (press.down) letGoIn(400); }, true);
+  for (const t of ["click", "pointercancel"]) window.addEventListener(t, () => { if (press.down) letGoIn(0); }, true);
+}
+
+/** gone(ev, x): an event that waited and is no longer wanted. */
+function emitter(gone = () => false) {
+  const fns = {}, waiting = [];
+  const tell = (ev, x) => { for (const f of fns[ev] || []) { try { f(x); } catch (e) { console.error(e); } } };
+  const catchUp = () => { press.told.delete(catchUp); while (waiting.length) { const [ev, x] = waiting.shift(); if (!gone(ev, x)) tell(ev, x); } };
   return {
     on(ev, fn) { (fns[ev] = fns[ev] || []).push(fn); return () => { fns[ev] = fns[ev].filter((f) => f !== fn); }; },
-    emit(ev, x) { for (const f of fns[ev] || []) { try { f(x); } catch (e) { console.error(e); } } },
+    emit(ev, x) {
+      if (press.down || waiting.length) { waiting.push([ev, x]); press.told.add(catchUp); return; }
+      tell(ev, x);
+    },
     count(ev) { return (fns[ev] || []).length; },
   };
 }
@@ -187,6 +215,7 @@ export function createLocal({ game, seats, options = {}, botDelayMs = 600, rng =
     on: ev.on,
     /** Submit a move for a human seat (pass-the-phone: name which seat). */
     act(action, seat) {
+      letGo();
       if (seat == null) seat = humanToAct()[0];
       try { state = step(game, state, seat, action, rng); }
       catch (e) { ev.emit("error", e); return { ok: false, message: e.message }; }
@@ -213,7 +242,8 @@ export function createLocal({ game, seats, options = {}, botDelayMs = 600, rng =
  */
 export function createOnline({ game, gameId = game && game.id, config = FIREBASE_CONFIG, botDelayMs = 700, turnTimeoutMs = TURN_TIMEOUT_MS, rng = Math.random, sdk = null, emulator = null, appName } = {}) {
   if (!/^[a-z0-9-]{1,32}$/.test(String(gameId))) throw new Error("gameId must be lower-case letters, digits or dashes");
-  const ev = emitter();
+  // a picture of a room this page has left since (or is leaving) isn't shown any more
+  const ev = emitter((e, x) => e === "change" && !!x.code && x.status !== "closed" && x.status !== "left" && (x.code !== code || hushed()));
   const RESUME_KEY = "online." + gameId;
 
   let F = null;            // firestore functions
@@ -835,7 +865,9 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   function watchOpen(cb) {
     let stopped = false, unsub = null, raw = null;
     const emit = () => {
+      press.told.delete(emit);
       if (stopped || !raw) return;
+      if (press.down) { press.told.add(emit); return; }   // a finger on a Join button: the list changes after it
       const t = Date.now();
       const rooms = raw.filter((r) => r.free > 0 && r.at && t - r.at < OPEN_STALE_MS && r.code !== code)
         .sort((a, b) => b.createdAt - a.createdAt);
@@ -1491,6 +1523,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
   }
 
   async function start(options) {
+    letGo();
     try {
       needHost();
       if (room.status !== "lobby") throw new Error("Already started.");
@@ -1520,6 +1553,7 @@ export function createOnline({ game, gameId = game && game.id, config = FIREBASE
 
   // ------------------------------------------------------------ moves
   async function act(action) {
+    letGo();
     if (!room) return fail(new Error("Not in a game."));
     const seat = mySeat();
     if (seat < 0) return fail(new Error("You don't have a seat."));
